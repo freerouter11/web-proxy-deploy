@@ -14,6 +14,11 @@
  *   ۳) microlink — پشتیبان آخر (بعضی وقت‌ها 429 می‌دهد)
  *
  * مسیرها: GET /remote (صفحه) · GET /api/nav?url= (JSON لینک‌ها) · GET /shot?url=&full=
+ *
+ * v5/S5: در Node، caller می‌تواند opts.dispatcher بدهد تا واکشیِ مقصدِ کاربر
+ * از همان Agentِ با lookup پین‌شده (ضد DNS-rebinding) عبور کند. در ورکر،
+ * dispatcher داده نمی‌شود و runtime خود کلادفلر بازه‌های خصوصی را می‌بندد.
+ * v5/S7: محدودیت نرخ مستقل برای این مسیرها را caller اعمال می‌کند (server/worker).
  */
 
 import { UA, isBlockedHost, normalizeTarget } from './lib.mjs';
@@ -147,10 +152,11 @@ const NAV_TIMEOUT = 20000;
 const NAV_HOPS = 6;
 const NAV_MAX_BYTES = 3 * 1024 * 1024;
 
-export async function navInfo(raw) {
+export async function navInfo(raw, opts) {
   const t0 = Date.now();
   const target = safeTarget(raw);
   if (!target) return { ok: false, error: 'آدرس نامعتبر است — فقط http/https از سایت‌های عمومی.', ms: 0 };
+  const dispatcher = opts && opts.dispatcher ? opts.dispatcher : undefined;
 
   let u = target;
   let resp = null;
@@ -170,6 +176,7 @@ export async function navInfo(raw) {
           'accept-language': 'fa,fa-IR;q=0.9,en;q=0.8',
         },
         signal: tSignal(NAV_TIMEOUT),
+        ...(dispatcher ? { dispatcher } : {}), // v5/S5: در Node از Agent پین‌شده
       });
     } catch (e) {
       const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
@@ -327,12 +334,15 @@ async function tryMicrolink(target, full) {
     if (r.ok) {
       const j = await r.json();
       const su = j && j.data && j.data.screenshot && j.data.screenshot.url;
-      if (su) {
-        const r2 = await fetch(su, { signal: tSignal(30000) });
+      // v5/S6: آدرس عکس برگشتی از API ثالث قبل از واکشی اعتبارسنجی می‌شود —
+      // قبلاً هر URL دلخواهی بدون چک دنبال می‌شد.
+      const suSafe = su ? safeTarget(su) : null;
+      if (suSafe) {
+        const r2 = await fetch(suSafe, { signal: tSignal(30000) });
         if (r2.ok) {
           const ct = r2.headers.get('content-type') || 'image/jpeg';
           const buf = await r2.arrayBuffer();
-          if (buf.byteLength > 4000) return { buf, ct: /^image\//i.test(ct) ? ct : 'image/jpeg', src: 'microlink' };
+          if (buf.byteLength > 4000 && /^image\//i.test(ct)) return { buf, ct: ct, src: 'microlink' };
         }
       }
     }
@@ -388,8 +398,9 @@ export function remotePage() {
 /**
  * هندلر مشترک؛ اگر مسیر مالِ ما نبود null برمی‌گرداند.
  * @param {URL} url شیء URL کامل درخواست (path از خودش گرفته می‌شود)
+ * @param {object} [opts] v5: { dispatcher } — فقط در Node برای واکشیِ پین‌شده (S5)
  */
-export async function handleRemote(url) {
+export async function handleRemote(url, opts) {
   // مسیرهای خراب (مثل /%) اینجا هم نباید Exception بدهند — الگوی مشترک worker/server
   let path;
   try { path = decodeURI(url.pathname); } catch (_) { path = url.pathname; }
@@ -398,7 +409,7 @@ export async function handleRemote(url) {
   if (path === '/api/nav') {
     const q = (url.searchParams.get('url') || '').trim();
     if (!q) return jsonResp({ ok: false, error: 'پارامتر url خالی است.' });
-    const info = await navInfo(q);
+    const info = await navInfo(q, opts);
     return jsonResp(info);
   }
 

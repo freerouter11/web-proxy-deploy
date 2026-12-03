@@ -298,8 +298,160 @@ function faviconResponse() {
 
 /* ------------------------ بازنویسی آدرس‌ها ------------------------ */
 
-/* آیا مسیری از مسیرهای داخلی خود پروکسی است؟ (در حالت SPA نباید به کوکی مبدأ برود) */
-const RESERVED_PATH_RE = /^(\/$|\/newtab$|\/remote$|\/configs$|\/yt(?:\/|$)|\/login$|\/logout$|\/health$|\/favicon\.ico$|\/assets\/|\/api\/|\/_ip|\/proxy$|\/shot$|\/__)/i;
+/* آیا مسیری از مسیرهای داخلی خود پروکسی است؟ (در حالت SPA نباید به کوکی مبدأ برود)
+ * تک‌منبعِ حقیقت (ADR-5): server.js و worker.js هم دقیقاً همین تابع را می‌گیرند.
+ * قبلاً سه کپیِ کمی متفاوت از این الگو در سه فایل بود — ریسک واگرایی runtimeها. */
+const RESERVED_PATH_RE = /^(\/index\.html$|\/$|\/newtab$|\/remote$|\/configs$|\/yt(?:\/|$)|\/login$|\/logout$|\/health$|\/favicon\.ico$|\/assets\/|\/api\/|\/_ip|\/proxy$|\/shot$|\/__)/i;
+
+function isReservedPath(p) {
+  return RESERVED_PATH_RE.test(String(p || ''));
+}
+
+/* ------------------- امنیت مشترک runtimeها (v5) -------------------
+ * توابع زیر بین Node و Cloudflare Workers مشترک‌اند و رفتار یکسان می‌سازند:
+ *   1) cacheTtlOf        — TTL کش از cache-control مبدأ (با احترام به no-store/private)
+ *   2) createAuthToken/  — کوکی احراز هویت امضاشده با HMAC + انقضا (ADR-2)
+ *      verifyAuthToken
+ *   3) shellRequestOk    — دروازه‌ی CSRF برای POSTهای وضعیت‌تغییردهنده (ADR-1)
+ */
+
+/* هدر را از دو شکل رایج (Headers استاندارد یا آبجکت ساده) بخوان */
+function hget(headers, name) {
+  const k = String(name).toLowerCase();
+  if (headers && typeof headers.get === 'function') return headers.get(k) || headers.get(name) || null;
+  if (headers && k in headers) return headers[k];
+  if (headers && name in headers) return headers[name];
+  return null;
+}
+
+/*
+ * TTL کش — از مبدأ خوانده می‌شود:
+ *   - no-store / no-cache / private → 0 (هرگز کش عمومی نشود — ADR-3)
+ *   - max-age → با سقف 6 ساعت
+ *   - پیش‌فرض 30 دقیقه
+ * قبلاً این تابع دو کپی (server/worker) داشت و no-store/private را نادیده می‌گرفت.
+ */
+function cacheTtlOf(headers) {
+  const cc = String(hget(headers, 'cache-control') || '').toLowerCase();
+  if (/no-store|no-cache|(^|[^\w])private/.test(cc)) return 0;
+  const m = /max-age\s*=\s*(\d+)/i.exec(cc);
+  if (m) return Math.min(Number(m[1]) || 1800, 21600);
+  return 1800;
+}
+
+/*
+ * توکن احراز هویت (ADR-2) — به‌جای مقدار ایستا:
+ *   token = nonce(16B) . exp(unix) . sig
+ *   sig  = HMAC-SHA256(key, nonce + '.' + exp)
+ *   key  = SHA-256('px-kdf:' + PX_SESSION_SECRET + ':' + password)
+ * ویژگی‌ها:
+ *   - هر ورود مقدار یکتا (nonce تصادفی)
+ *   - انقضای اجباری (اینجا ۳۰ روز)
+ *   - جعل بدون دانستن رمز/سیکرت ممکن نیست؛ توکن لو‌شده رمز را فاش نمی‌کند
+ *   - «خروج از همه دستگاه‌ها» = تغییر رمز یا PX_SESSION_SECRET
+ * از WebCrypto استفاده می‌کند که در Node (globalThis.crypto) و Workers یکسان است.
+ */
+const AUTH_TTL_SEC = 30 * 24 * 3600;
+
+async function _authKeyReal(password, secret) {
+  const enc = new TextEncoder();
+  const material = await crypto.subtle.digest('SHA-256', enc.encode('px-kdf:' + String(secret || '') + ':' + String(password || '')));
+  return crypto.subtle.importKey('raw', material, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+
+async function createAuthToken(password, secret, ttlSec) {
+  const nonce = crypto.getRandomValues(new Uint8Array(16));
+  const nonceHex = [...nonce].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const exp = Math.floor(Date.now() / 1000) + (ttlSec || AUTH_TTL_SEC);
+  const payload = nonceHex + '.' + exp;
+  const key = await _authKeyReal(password, secret);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  const sigHex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return payload + '.' + sigHex;
+}
+
+async function verifyAuthToken(token, password, secret, nowSec) {
+  const t = String(token || '');
+  const m = /^([0-9a-f]{32})\.(\d+)\.([0-9a-f]{64})$/.exec(t);
+  if (!m) return false;
+  const payload = m[1] + '.' + m[2];
+  const exp = Number(m[2]);
+  if (!Number.isFinite(exp) || (nowSec || Math.floor(Date.now() / 1000)) >= exp) return false;
+  try {
+    const key = await _authKeyReal(password, secret);
+    const sigBytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) sigBytes[i] = parseInt(m[3].slice(i * 2, i * 2 + 2), 16);
+    return await crypto.subtle.verify('HMAC', key, sigBytes, new TextEncoder().encode(payload));
+  } catch (_) { return false; }
+}
+
+/*
+ * دروازه‌ی CSRF برای POSTهای وضعیت‌تغییردهنده (ADR-1).
+ *
+ * مسئله: صفحه‌ی مقصد بعد از پروکسی «هم‌مبدأ» با شل است؛ Origin-check تنها نمی‌تواند
+ * آن را از شل تشخیص دهد. سیگنال جعل‌ناپذیرِ مرورگر، Referer است: سند مقصد هرگز
+ * نمی‌تواند از مسیر رزروشده‌ی شل سرو شود (RESERVED_PATH تضمین می‌کند).
+ *
+ * قواعد پذیرش POST:
+ *   1) Sec-Fetch-Site اگر حاضر است → فقط same-origin/none (جعل‌ناپذیر).
+ *   2) Origin اگر حاضر است → میزبانش همان سرور باشد.
+ *   3) Referer اگر حاضر است → میزبان همان سرور و مسیرش فقط مسیر شل
+ *      (/, /index.html, /newtab).
+ *   4) Referer و Origin و Sec-Fetch همه غایب → درخواست غیرمرورگری
+ *      (curl/اپ اندروید) → قبول.
+ *   5) Referer غایب ولی Origin یا Sec-Fetch حاضر → رد (مهاجم می‌تواند
+ *      referrerPolicy:'no-referrer' بگذارد و Referer را حذف کند).
+ * @param {Function} gh  تابع (name)=>value برای خواندن هدر درخواست
+ * @param {string} selfHost میزبان خود سرور (host header)
+ */
+/* مقایسه‌ی میزبان با نرمال‌سازی پورت پیش‌فرض:
+ * URL.host پورتِ پیش‌فرضِ پروتکل را حذف می‌کند (https:443/http:80) ولی هدر
+ * Host/Origin ممکن است با پورت بیاید — هر دو طرف نرمال می‌شوند تا مقایسه درست باشد. */
+function hostMatches(candidate, selfHost) {
+  try {
+    const u = new URL(candidate);
+    let self = String(selfHost || '').trim().toLowerCase();
+    if (u.protocol === 'https:' && self.endsWith(':443')) self = self.slice(0, -4);
+    else if (u.protocol === 'http:' && self.endsWith(':80')) self = self.slice(0, -3);
+    return u.host === self;
+  } catch (_) { return false; }
+}
+
+function shellRequestOk(gh, selfHost) {
+  const origin = gh('origin');
+  const sfs = gh('sec-fetch-site');
+  const referer = gh('referer');
+
+  // 1) Sec-Fetch-Site (در مرورگرهای مدرن جعل‌ناپذیر است)
+  if (sfs && sfs !== 'same-origin' && sfs !== 'none') return false;
+
+  // 4) درخواست غیرمرورگری (curl/اپ اندروید) یا ناوبری کاربر (Sec-Fetch-Site: none
+  //    = تایپ مستقیم/بوکمارک) — هیچ‌کدام از صفحه‌ی مقصد سرچشمه نمی‌گیرند و
+  //    Sec-Fetch قابل جعل توسط صفحه نیست.
+  if (!origin && !referer && (!sfs || sfs === 'none')) return true;
+
+  if (origin && !hostMatches(origin, selfHost)) return false;
+
+  // 5) بافت مرورگری ولی بدون Referer → رد
+  if (!referer) return false;
+
+  // 3) Referer باید صفحه‌ی شل باشد
+  try {
+    const ru = new URL(referer);
+    if (!hostMatches(referer, selfHost)) return false;
+    const p = ru.pathname === '/index.html' ? '/' : ru.pathname;
+    return p === '/' || p === '/newtab';
+  } catch (_) { return false; }
+}
+
+/* هدرهای سخت‌کننده برای صفحات خودِ برنامه (شل/لاگین/خطا) */
+function securityHeaders(extra) {
+  const h = extra || {};
+  h['x-content-type-options'] = 'nosniff';
+  h['referrer-policy'] = 'same-origin';   // Referer برای POSTهای مدیریتی لازم است؛ cross-origin حذف می‌شود
+  h['x-robots-tag'] = 'noindex';
+  return h;
+}
 
 function proxiedPath(u, base, opts) {
   if (u === null || u === undefined) return null;
@@ -2033,6 +2185,7 @@ export {
   esc, parseCookies, fmtViews, fmtDur, normalizeTarget, isBlockedHost, createCookieJar,
   page, loginPage, errorPage, notFoundPage, faviconResponse,
   proxiedPath, rewriteHtml, rewriteCss, CLIENT_PATCH,
+  isReservedPath, hget, cacheTtlOf, createAuthToken, verifyAuthToken, shellRequestOk, securityHeaders,
   innertube, ytPlayerInfo, ytSearch, ytPlaylist, ytRouteFor, hlsRewrite, isGooglevideo,
   ytHomePage, ytSearchPage, ytPlaylistPage, ytPlayerPage, ytLoadingPage,
   shellPage, newtabPage,

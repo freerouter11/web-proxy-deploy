@@ -577,9 +577,21 @@ public class MainActivity extends Activity {
                     parseUri.setComponent(null);
                     startActivity(parseUri);
                 } catch (Exception unused) {
+                    // v5/S13: فقط http/https در WebView بارگذاری می‌شود —
+                    // قبلاً هر scheme ی از جمله file: پذیرفته می‌شد.
                     String queryParameter = uri.getQueryParameter("browser_fallback_url");
                     if (queryParameter != null) {
-                        this.web.loadUrl(queryParameter);
+                        try {
+                            Uri fallbackUri = Uri.parse(queryParameter);
+                            String fallbackScheme = fallbackUri.getScheme();
+                            if (fallbackScheme != null
+                                    && (fallbackScheme.equalsIgnoreCase("http")
+                                        || fallbackScheme.equalsIgnoreCase("https"))) {
+                                this.web.loadUrl(queryParameter);
+                            }
+                        } catch (Exception unusedFb) {
+                            /* نشانی خراب — نادیده گرفته می‌شود */
+                        }
                     }
                 }
             } catch (Exception unused2) {

@@ -29,6 +29,7 @@ import {
   esc, parseCookies, normalizeTarget, isBlockedHost, createCookieJar,
   page, loginPage, errorPage, notFoundPage,
   rewriteHtml, rewriteCss,
+  isReservedPath, hget, cacheTtlOf, createAuthToken, verifyAuthToken, shellRequestOk, securityHeaders,
   ytPlayerInfo, ytSearch, ytPlaylist, ytRouteFor, hlsRewrite, isGooglevideo,
   ytHomePage, ytSearchPage, ytPlaylistPage, ytPlayerPage,
   shellPage, newtabPage,
@@ -36,11 +37,8 @@ import {
 import { handleRemote } from './remote.mjs';
 import { handleConfigs } from './configs.mjs';
 
-/* مسیرهای رزروشده‌ی داخلی — در حالت SPA نباید به کوکی مبدأ برند */
-const RESERVED_PATH_CHECK = (p) => p === '/' || p === '/newtab' || p === '/remote' || p === '/configs'
-  || p.startsWith('/yt/') || p === '/yt' || p === '/login' || p === '/logout' || p === '/health'
-  || p === '/favicon.ico' || p.startsWith('/assets/') || p.startsWith('/api/')
-  || p.startsWith('/_ip') || p === '/proxy' || p === '/shot' || p.startsWith('/__');
+/* مسیرهای رزروشده‌ی داخلی — در حالت SPA نباید به کوکی مبدأ برند.
+ * (v5: تعریف محلی حذف شد — تک‌منبعِ حقیقت isReservedPath در lib.mjs است، ADR-5) */
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -70,7 +68,8 @@ const ALLOW_PRIVATE = String(process.env.ALLOW_PRIVATE || '').toLowerCase() === 
 const TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS || 30000);
 const RATE_LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 300);   // 0 = بی‌نهایت
 const IP_RATE_LIMIT = Number(process.env.IP_API_LIMIT_PER_MIN || 30);
-const SECRET = crypto.randomBytes(32);
+const REMOTE_API_LIMIT = Number(process.env.REMOTE_API_LIMIT_PER_MIN || 30); // v5/S7: /api/nav و /shot
+// (v5: SECRET تصادفی per-process حذف شد — توکن احراز هویت حالا امضاشده است، ADR-2)
 const HLS_JS = (() => {
   try { return fs.readFileSync(path.join(__dirname, 'hls.min.js'), 'utf8'); }
   catch (_) { return '/* hls.min.js not found */'; }
@@ -84,6 +83,38 @@ const HLS_JS = (() => {
 let UNDICI = null;
 try { UNDICI = await import('undici'); } catch (_) { UNDICI = null; }
 
+/* ------------------- DNS پین‌شده و اعتبارسنجی‌شده (ADR-4, S5) -------------------
+ * ایراد قبلی: اتصال و بررسی DNS دو مرحله‌ی جدا بودند (TOCTOU → DNS rebinding:
+ * پاسخ اول به IP عمومی، پاسخ اتصال به IP خصوصی) و خطای resolver «عبور» بود.
+ * حالا همه‌ی اتصال‌های FAST_AGENT از این lookup می‌گذرند:
+ *   resolve → همه‌ی آدرس‌ها با isBlockedHost چک می‌شوند → اتصال فقط به آدرس
+ *   تأییدشده برقرار می‌شود (خودِ net/tls از نتیجه‌ی همین lookup استفاده می‌کند).
+ * آدرسِ خصوصی یا resolverِ خطاداده → اتصال رد می‌شود (fail-closed).
+ * خطای «دامنه وجود ندارد» به fetch برمی‌گردد تا پیام درست 502 بدهد. */
+const SSRF_LOOKUP = (hostname, opts, cb) => {
+  // حالت تست/لوکال (ALLOW_PRIVATE): همان رفتار عادی dns — سقف‌ها فقط در حالت امن
+  if (ALLOW_PRIVATE) return dns.lookup(hostname, opts, cb);
+  const family = (opts && opts.family) || 0;
+  dns.lookup(hostname, { family, all: true })
+    .then((addrs) => {
+      if (!Array.isArray(addrs) || addrs.length === 0) {
+        const e = new Error('ENOTFOUND_' + hostname); e.code = 'ENOTFOUND'; return cb(e);
+      }
+      const allowed = addrs.filter((a) => !isBlockedHost(String(a.address).replace(/^\[|\]$/g, '')));
+      if (allowed.length === 0) {
+        const e = new Error('آدرس‌های دامنه در بازه‌ی خصوصی/رزروشده‌اند (SSRF)'); e.code = 'ERR_SSRF_BLOCKED';
+        return cb(e);
+      }
+      // فقط آدرس‌های تأییدشده برگردند — اتصال به همین‌ها پین می‌شود
+      cb(null, allowed.map((a) => ({ address: a.address, family: a.family })));
+    })
+    .catch((e) => {
+      if (e && (e.code === 'ENOTFOUND' || /ENOTFOUND/.test(String(e.message)))) return cb(e);
+      const e2 = new Error('DNS resolver پاسخ نداد (fail-closed)'); e2.code = 'ERR_DNS_FAIL_CLOSED';
+      cb(e2);
+    });
+};
+
 const FAST_AGENT = UNDICI ? new UNDICI.Agent({
   connections: 128,            // اتصال همزمان به هر مبدأ
   pipelining: 1,
@@ -91,7 +122,7 @@ const FAST_AGENT = UNDICI ? new UNDICI.Agent({
   keepAliveMaxTimeout: 600_000,
   headersTimeout: Math.max(TIMEOUT_MS, 20_000),
   bodyTimeout: 0,              // جریان بدنه (ویدیو) بدون مهلت — فقط سرآیند مهلت دارد
-  connect: { timeout: 12_000 },
+  connect: { timeout: 12_000, lookup: SSRF_LOOKUP },
 }) : null;
 
 function doFetch(url, opts) {
@@ -175,21 +206,18 @@ function cachePut(k, buf, ctype, ttl) {
   cacheBytes += buf.length;
 }
 
-function cacheTtlOf(headers) {
-  const cc = headers['cache-control'] || '';
-  const m = /max-age\s*=\s*(\d+)/i.exec(cc);
-  if (m) return Math.min(Number(m[1]) || 1800, 21600);
-  return 1800;
-}
+/* (v5: تعریف محلی cacheTtlOf حذف شد — نسخه‌ی مشترکِ lib.mjs حالا no-store/private
+ * را هم رعایت می‌کند و هم هدر استاندارد و هم آبجکت ساده را می‌خواند — ADR-3/S16) */
 
 /* --------------------------- ابزارها --------------------------- */
 
 function sendHtml(res, status, body) {
-  res.writeHead(status, {
+  // v5/S14: هدرهای سخت‌کننده روی همه‌ی صفحات خود برنامه (شل/لاگین/خطا)
+  res.writeHead(status, securityHeaders({
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
     'x-robots-tag': 'noindex',
-  });
+  }));
   res.end(body);
 }
 
@@ -200,6 +228,18 @@ async function sendWebResponse(res, r) {
   const buf = Buffer.from(await r.arrayBuffer());
   res.writeHead(r.status, headers);
   res.end(buf);
+}
+
+/* پاسخ استاندارد 429 برای مسیرهای remote (سوچه‌ی مشترک sendWebResponse) */
+function jsonRespRateLimited() {
+  return new Response(JSON.stringify({ ok: false, error: 'درخواست‌های زیاد؛ کمی صبر کن.' }), {
+    status: 429,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-robots-tag': 'noindex',
+    },
+  });
 }
 
 function readBody(req, limit) {
@@ -251,10 +291,27 @@ function rateLimited(ip, zone, limit) {
   return b.n > limit;
 }
 
+/* درخواست پشت پروکسیِ اعتمادشده است؟ (S2)
+ * منطق: فقط وقتی سوکتِ خودِ کلاینت آدرس خصوصی/loopback است (یعنی یک پراکسیِ
+ * زیرساختی مثل Render/Nginx جلوی ماست — کلاینتِ اینترنت هرگز آدرس خصوصی ندارد)
+ * یا TRUST_PROXY=true صریحاً داده شده، آخرین مدخلِ X-Forwarded-For باور می‌شود.
+ * آخرین مدخل را خودِ پلتفرم اضافه می‌کند و کلاینت نمی‌تواند آن را جعل کند؛
+ * قبلاً «اولین» مدخل خوانده می‌شد که هر کلاینتی می‌توانست بنویسد و قفل
+ * ورود/نرخ را دور بزند. اتصال مستقیم عمومی → XFF کلاینت نادیده گرفته می‌شود. */
+const TRUST_PROXY = String(process.env.TRUST_PROXY || '').toLowerCase() === 'true';
 function clientIp(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff) return xff.split(',')[0].trim();
-  return req.socket.remoteAddress || '?';
+  const sock = (req.socket && req.socket.remoteAddress) || '?';
+  const behindInfraProxy = TRUST_PROXY || isBlockedHost(sock.replace(/^::ffff:/, ''));
+  if (behindInfraProxy) {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length) return parts[parts.length - 1]; // آخرین = نزدیک‌ترین پراکسیِ معتبر
+    }
+    const xr = req.headers['x-real-ip'];
+    if (typeof xr === 'string' && xr.trim()) return xr.trim();
+  }
+  return sock;
 }
 
 /* تلاش‌های ورود ناموفق — ۸ تلاش در ۱۰ دقیقه برای هر IP */
@@ -279,9 +336,12 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(ha, hb);
 }
 
-/* ------------------- محافظت DNS (ضد DNS-rebinding ساده) -------------------
+/* ------------------- محافظت DNS (ضد DNS-rebinding، لایه اول) -------------------
  * اگر دامنه‌ای به IP خصوصی resolve شود (حتی اگر نامش بی‌ضرر باشد) بلاک می‌شود.
  * نتیجه‌ها ۱۰ دقیقه کش می‌شوند تا هزینه‌ی تأخیر تقریباً صفر باشد.
+ * v5 (S5): خطای resolver دیگر «عبور» نیست — جز ENOTFOUND (دامنه وجود ندارد؛
+ * به fetch برمی‌گردد تا خطای درست بدهد) بقیه fail-closed می‌شوند.
+ * لایه‌ی دومِ پین‌کردن آدرس، SSRF_LOOKUP روی خودِ Agent است (ADR-4).
  */
 const dnsOkCache = new Map(); // host -> {ok, at}
 async function egressAllowed(hostname) {
@@ -293,11 +353,18 @@ async function egressAllowed(hostname) {
   let e = dnsOkCache.get(h);
   if (!e || Date.now() - e.at > 10 * 60 * 1000) {
     let ok = true;
+    let err = '';
     try {
       const addrs = await dns.lookup(h, { all: true });
       if (addrs.length && addrs.some((a) => isBlockedHost(a.address))) ok = false;
-    } catch (_) { /* resolve نشد → fetch خودش خطا می‌دهد؛ عبور */ }
-    e = { ok, at: Date.now() };
+    } catch (ex) {
+      if (ex && (ex.code === 'ENOTFOUND' || /getaddrinfo/i.test(String(ex.message)))) {
+        ok = true; // دامنه وجود ندارد — fetch خطای درست 502 می‌دهد؛ مسیر حمله نیست
+      } else {
+        ok = false; err = 'dns'; // resolver خطا داد → fail-closed (ایراد قبلی: عبور!)
+      }
+    }
+    e = { ok, err, at: Date.now() };
     if (dnsOkCache.size > 3000) { let i = 0; for (const k of dnsOkCache.keys()) { dnsOkCache.delete(k); if (++i >= 1500) break; } }
     dnsOkCache.set(h, e);
   }
@@ -334,7 +401,24 @@ const ipState = {
 };
 
 const proxyAgents = new Map(); // آدرس پروکسی → ProxyAgent (اتصال زنده)
-function proxyDispatcher(u) {
+const proxyDenied = new Set(); // میزبان‌های پروکسی که SSRF رد کرده — دیگر امتحان نشوند
+
+/* S15: میزبانِ پروکسی خروجی هم از نظر SSRF بررسی می‌شود — قبلاً هر آدرسی
+ * (حتی 169.254.169.254 یا IP خصوصی) به‌عنوان پروکسی پذیرفته می‌شد و از طریق
+ * CONNECT می‌شد به سرویس‌های داخلی رسید. */
+async function proxyUrlAllowed(u) {
+  if (!u) return false;
+  let host = '';
+  try { host = new URL(u).hostname; } catch (_) { return false; }
+  if (!host) return false;
+  if (proxyDenied.has(host)) return false;
+  if (isBlockedHost(host)) { proxyDenied.add(host); return false; }
+  if (!(await egressAllowed(host))) { proxyDenied.add(host); return false; }
+  return true;
+}
+
+async function proxyDispatcher(u) {
+  if (!(await proxyUrlAllowed(u))) throw Object.assign(new Error('پروکسی نامعتبر یا آدرس غیرمجاز (SSRF)'), { code: 'SSRF' });
   let a = proxyAgents.get(u);
   if (!a) {
     a = new UNDICI.ProxyAgent({
@@ -343,7 +427,7 @@ function proxyDispatcher(u) {
       keepAliveTimeout: 30_000,
       headersTimeout: 15_000,
       bodyTimeout: 0,
-      connect: { timeout: 10_000 },
+      connect: { timeout: 10_000, lookup: SSRF_LOOKUP },
     });
     if (proxyAgents.size > 48) {
       const first = proxyAgents.keys().next().value;
@@ -355,13 +439,13 @@ function proxyDispatcher(u) {
   return a;
 }
 
-function activeDispatcher() {
+async function activeDispatcher() {
   if (UNDICI) {
     if (ipState.mode === 'manual' && ipState.manualUrl) {
-      try { return proxyDispatcher(ipState.manualUrl); } catch (_) { /* پایین می‌افتد */ }
+      try { return await proxyDispatcher(ipState.manualUrl); } catch (_) { /* پایین می‌افتد */ }
     }
     if (ipState.mode === 'pool' && ipState.active && ipState.active.url) {
-      try { return proxyDispatcher(ipState.active.url); } catch (_) { /* پایین می‌افتد */ }
+      try { return await proxyDispatcher(ipState.active.url); } catch (_) { /* پایین می‌افتد */ }
     }
   }
   return FAST_AGENT;
@@ -395,7 +479,7 @@ async function ipEcho(dispatcher, timeoutMs) {
 }
 
 async function testProxy(u, timeoutMs) {
-  const echo = await ipEcho(proxyDispatcher(u), timeoutMs || 9000);
+  const echo = await ipEcho(await proxyDispatcher(u), timeoutMs || 9000);
   return { url: u, ...echo, checkedAt: Date.now() };
 }
 
@@ -546,6 +630,7 @@ async function fetchTarget(targetUrl, method, reqHeaders, bodyBuf, sid) {
   let m = method;
   let buf = bodyBuf;
   let resp = null;
+  let personal = false; // v5/S4: آیا کوکیِ شخصی این نشست به مقصد فرستاده شد؟
 
   for (let hop = 0; hop < 6; hop++) {
     const uu = new URL(url);
@@ -569,7 +654,7 @@ async function fetchTarget(targetUrl, method, reqHeaders, bodyBuf, sid) {
     if (reqHeaders['if-none-match']) headers['if-none-match'] = reqHeaders['if-none-match'];
     if (reqHeaders['if-modified-since']) headers['if-modified-since'] = reqHeaders['if-modified-since'];
     const jc = jar.cookie(sid, uu.origin);
-    if (jc) headers.cookie = jc;
+    if (jc) { headers.cookie = jc; personal = true; }
     if (buf && m !== 'GET' && m !== 'HEAD') {
       headers['content-type'] = reqHeaders['content-type'] || 'application/octet-stream';
     }
@@ -579,7 +664,7 @@ async function fetchTarget(targetUrl, method, reqHeaders, bodyBuf, sid) {
       headers,
       body: (m === 'GET' || m === 'HEAD') ? undefined : buf,
       redirect: 'manual',
-      dispatcher: activeDispatcher(),
+      dispatcher: await activeDispatcher(),
     }, TIMEOUT_MS);
 
     jar.add(sid, uu.origin, resp.headers.getSetCookie ? resp.headers.getSetCookie() : (resp.headers.get('set-cookie') ? [resp.headers.get('set-cookie')] : []));
@@ -595,9 +680,9 @@ async function fetchTarget(targetUrl, method, reqHeaders, bodyBuf, sid) {
       }
       continue;
     }
-    return { resp, url };
+    return { resp, url, personal };
   }
-  return { resp, url };
+  return { resp, url, personal };
 }
 
 /* ------------------------- پروکسی HLS یوتیوب ------------------------- */
@@ -618,7 +703,7 @@ async function hlsRequest(req, res, u) {
 
   let resp;
   try {
-    resp = await doFetchStream(u, { headers, redirect: 'follow', dispatcher: activeDispatcher() }, TIMEOUT_MS);
+    resp = await doFetchStream(u, { headers, redirect: 'follow', dispatcher: await activeDispatcher() }, TIMEOUT_MS);
   } catch (e) {
     noteRouteFailure();
     res.writeHead(502, { 'content-type': 'text/plain' });
@@ -676,8 +761,11 @@ async function hlsRequest(req, res, u) {
 async function proxyRequest(targetUrl, req, res, bodyBuf, sid, originMode) {
   const method = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) ? req.method : 'GET';
 
-  // کش ایستاها
-  const cacheable = method === 'GET' && !req.headers.range;
+  // کش ایستاها — v5/S4: پاسخ‌های «شخصی» (با کوکی کاربر گرفته‌شده) نه ذخیره
+  // و نه بازخوانی می‌شوند تا محتوای کاربر A به کاربر B نشت نکند.
+  let personal = false;
+  try { personal = sid ? !!jar.cookie(sid, new URL(targetUrl).origin) : false; } catch (_) { personal = false; }
+  const cacheable = method === 'GET' && !req.headers.range && !personal;
   if (cacheable) {
     const hit = cacheGet('static:' + targetUrl);
     if (hit) {
@@ -782,8 +870,11 @@ async function proxyRequest(targetUrl, req, res, bodyBuf, sid, originMode) {
 
   // ایستا (عکس/فونت/اسکریپت/ویدیو): پاسخ فوری + کش موازی
   // (نسخه‌های قبلی کل فایل را بافر می‌کردند و بعد می‌فرستادند؛ الان بایت
-  // اول همان لحظه به سمت مرورگر می‌رود و کش هم در پس‌زمینه پر می‌شود)
-  const wantCache = cacheable && resp.status === 200 && CACHE_TYPES.test(ctype) && !resp.headers.get('set-cookie');
+  //   اول همان لحظه به سمت مرورگر می‌رود و کش هم در پس‌زمینه پر می‌شود)
+  // v5/S4: personal=false پیش‌شرط است (بالا) و no-store/private مبدأ هم
+  // از طریق cacheTtlOf رعایت می‌شود؛ TTL صفر یعنی ذخیره نمی‌شود (ADR-3).
+  const wantCache = cacheable && resp.status === 200 && CACHE_TYPES.test(ctype)
+    && !resp.headers.get('set-cookie') && cacheTtlOf(resp.headers) > 0;
   if (wantCache) headers['x-px-cache'] = 'MISS';
   res.writeHead(resp.status, headers);
   if (!resp.body) return res.end();
@@ -809,18 +900,29 @@ async function proxyRequest(targetUrl, req, res, bodyBuf, sid, originMode) {
   src.pipe(res);
 }
 
-/* --------------------------- احراز هویت --------------------------- */
+/* --------------------------- احراز هویت (S3 / ADR-2) ---------------------------
+ * قبلا: کوکی px_auth مقدار ایستا (HMAC کلیدِ تصادفی per-process) بود؛ یک بار لو
+ * شود تا ۳۰ روز معتبر است و قابل ابطال نیست.
+ * حالا: توکن امضاشده‌ی nonce.exp.sig با HMAC-SHA256 (تابع مشترک lib.mjs) —
+ * هر ورود مقدار یکتا، انقضای اجباری، جعل‌ناپذیر بدون رمز/سیکرت.
+ * «خروج از همه دستگاه‌ها» = تغییر رمز یا PX_SESSION_SECRET. */
 
-function authValue() {
-  return crypto.createHmac('sha256', SECRET).update('web-proxy-auth-v1').digest('hex');
+const SESSION_SECRET = String(process.env.PX_SESSION_SECRET || '').trim();
+
+function isHttps(req) {
+  // پشت TLSِ پلتفرم (Render) هستیم؟ — برای فلگ Secure کوکی
+  const xfproto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  if (xfproto) return xfproto === 'https';
+  return Boolean(req.socket && req.socket.encrypted);
 }
 
-function authOk(req) {
+async function authOk(req) {
+  if (!PASSWORD) return true;
   const cookies = parseCookies(req.headers.cookie);
-  return cookies[AUTH_COOKIE] === authValue();
+  return await verifyAuthToken(cookies[AUTH_COOKIE], PASSWORD, SESSION_SECRET);
 }
 
-function handleLogin(req, res) {
+async function handleLogin(req, res) {
   const ip = clientIp(req);
   if (loginLimited(ip)) {
     return sendHtml(res, 429, loginPage(false, 'تلاش‌های ناموفق زیاد بود؛ ۱۰ دقیقه صبر کن.'));
@@ -830,15 +932,16 @@ function handleLogin(req, res) {
     data += c;
     if (data.length > 10000) { res.writeHead(413); res.end(); req.destroy(); }
   });
-  req.on('end', () => {
+  req.on('end', async () => {
     let pass = '';
     try { pass = String(new URLSearchParams(data).get('password') || ''); } catch (_) { /* خالی */ }
     if (safeEqual(pass, PASSWORD)) {
       loginFails.delete(ip);
-      res.writeHead(302, {
+      const token = await createAuthToken(PASSWORD, SESSION_SECRET);
+      res.writeHead(302, securityHeaders({
         'location': '/',
-        'set-cookie': AUTH_COOKIE + '=' + authValue() + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000',
-      });
+        'set-cookie': AUTH_COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000' + (isHttps(req) ? '; Secure' : ''),
+      }));
       res.end();
     } else {
       noteLoginFail(ip);
@@ -873,7 +976,7 @@ async function handle(req, res) {
 
   // قفل رمز
   if (PASSWORD) {
-    if (!authOk(req)) {
+    if (!(await authOk(req))) {
       if (u.pathname === '/login' && req.method === 'POST') return handleLogin(req, res);
       if (u.pathname === '/login') return sendHtml(res, 200, loginPage(false));
       return sendHtml(res, 401, loginPage(false));
@@ -893,14 +996,22 @@ async function handle(req, res) {
     return res.end(shellPage(!!PASSWORD));
   }
   if (p === '/newtab') return sendHtml(res, 200, newtabPage());
-  /* ---------- مرورگر تصویری (ریموت) ---------- */
+  /* ---------- مرورگر تصویری (ریموت) ----------
+   * v5/S5: واکشیِ مقصدِ کاربر از همان Agent با lookup پین‌شده (ضد DNS-rebinding)
+   * می‌گذرد — قبلاً fetch سراسری بدون هیچ بررسی DNS روی Node بود.
+   * v5/S7: /api/nav و /shot محدودیت نرخ مستقل دارند (هر کدام زنجیره‌ی سنگین
+   * واکشی/عکس‌گیری ثالث است و قبلاً فقط زیر سقف کلی بودند). */
   if (p === '/remote' || p === '/api/nav' || p === '/shot') {
-    const rr = await handleRemote(u);
+    if (p !== '/remote' && rateLimited(cip, 'remote', REMOTE_API_LIMIT)) {
+      sendWebResponse(res, jsonRespRateLimited());
+      return;
+    }
+    const rr = await handleRemote(u, UNDICI ? { dispatcher: FAST_AGENT } : undefined);
     if (rr) return sendWebResponse(res, rr);
   }
   /* ---------- کانفیگ‌های آماده (گیت‌هاب) ---------- */
   if (p === '/configs' || p === '/api/configs') {
-    const rr = await handleConfigs(u, cip);
+    const rr = await handleConfigs(u, cip, UNDICI ? { dispatcher: FAST_AGENT } : undefined); // v5/S5+S6
     if (rr) return sendWebResponse(res, rr);
   }
   if (u.pathname === '/login') { res.writeHead(302, { location: '/' }); return res.end(); }
@@ -918,13 +1029,15 @@ async function handle(req, res) {
   }
 
   /* ---------- تغییر IP خروجی ----------
-   * قفل امنیتی: درخواست‌های تغییردهنده (POST) فقط از مبدأ خود سرور پذیرفته
-   * می‌شوند. قبلاً CORS باز (*) بود و هر سایتی می‌توانست حالت خروجی را عوض کند.
-   * پنل پوسته هم اگر سرور فعال جای دیگری باشد، از مسیر /proxy خودش می‌رود. */
+   * قفل امنیتی (v5/S1): درخواست‌های تغییردهنده (POST) فقط از صفحات خودِ شل
+   * پذیرفته می‌شوند. قبلاً فقط Origin چک می‌شد که صفحه‌ی مقصدِ هم‌مبدأ هم می‌توانست
+   * عبور کند و کل ترافیک خروجی را به پروکسی مهاجم ببرد. حالا دروازه‌ی مشترک
+   * shellRequestOk (lib.mjs، ADR-1) این مسیر را می‌بندد: Referer مسیر شل +
+   * Sec-Fetch-Site + Origin. پنل پوسته هم اگر سرور فعال جای دیگری باشد،
+   * از مسیر /proxy خودش می‌رود. */
+  const gh = (n) => (typeof req.headers[n] === 'string' ? req.headers[n] : null);
   function sameOriginOk() {
-    const orig = req.headers.origin;
-    if (!orig) return true; // درخواست غیرمرورگری (اپ/curl) — Origin ندارد
-    try { return new URL(orig).host === host; } catch (_) { return false; }
+    return shellRequestOk(gh, host);
   }
   const IP_JSON = {
     'content-type': 'application/json; charset=utf-8',
@@ -946,7 +1059,7 @@ async function handle(req, res) {
   if (p === '/_ip/test') {
     const out = { supported: !!UNDICI, mode: ipState.mode };
     try {
-      const echo = UNDICI ? await ipEcho(activeDispatcher(), 12000)
+      const echo = UNDICI ? await ipEcho(await activeDispatcher(), 12000)
         : await (async () => { const t0 = Date.now(); const r = await fetch('https://api.ipify.org/?format=json', { signal: AbortSignal.timeout(12000) }); const j = await r.json(); return { ip: j.ip, country: '', cc: '', latency: Date.now() - t0 }; })();
       out.ok = true; out.ip = echo.ip; out.country = echo.country; out.cc = echo.cc; out.latency = echo.latency;
     } catch (e) {
@@ -956,7 +1069,7 @@ async function handle(req, res) {
     return res.end(JSON.stringify(out));
   }
   if (p === '/_ip/rotate' && req.method === 'POST') {
-    if (!sameOriginOk()) { res.writeHead(403, IP_JSON); return res.end(JSON.stringify({ ok: false, error: 'درخواست از مبدأ ناشناس پذیرفته نمی‌شود.' })); }
+    if (!sameOriginOk()) { res.writeHead(403, IP_JSON); return res.end(JSON.stringify({ ok: false, error: 'درخواست فقط از صفحات خود برنامه پذیرفته می‌شود.' })); }
     try {
       await rotateIp();
       res.writeHead(200, IP_JSON);
@@ -967,7 +1080,7 @@ async function handle(req, res) {
     }
   }
   if (p === '/_ip/mode' && req.method === 'POST') {
-    if (!sameOriginOk()) { res.writeHead(403, IP_JSON); return res.end(JSON.stringify({ ok: false, error: 'درخواست از مبدأ ناشناس پذیرفته نمی‌شود.' })); }
+    if (!sameOriginOk()) { res.writeHead(403, IP_JSON); return res.end(JSON.stringify({ ok: false, error: 'درخواست فقط از صفحات خود برنامه پذیرفته می‌شود.' })); }
     const body = await readBody(req, 64 * 1024).catch(() => Buffer.alloc(0));
     let mode = '';
     let proxyUrl = '';
@@ -990,6 +1103,13 @@ async function handle(req, res) {
         res.writeHead(400, IP_JSON);
         return res.end(JSON.stringify({ ok: false, error: 'آدرس پروکسی باید به شکل http://host:port یا http://user:pass@host:port باشد.' }));
       }
+      // v5/S15: میزبان پروکسی «هنگام ست‌کردن» از نظر SSRF بررسی می‌شود —
+      // قبلاً هر آدرسی (حتی 169.254.169.254) پذیرفته می‌شد. (دوباره هم در
+      // لحظه‌ی اتصال چک می‌شود — دفاع دولایه.)
+      if (!(await proxyUrlAllowed(proxyUrl))) {
+        res.writeHead(400, IP_JSON);
+        return res.end(JSON.stringify({ ok: false, error: 'آدرس پروکسی به میزبان داخلی/رزروشده اشاره می‌کند و مجاز نیست.' }));
+      }
       ipState.manualUrl = proxyUrl;
       ipState.active = null;
     } else if (mode === 'pool') {
@@ -1007,7 +1127,7 @@ async function handle(req, res) {
 
   /* ---------- مسیرهای یوتیوب ---------- */
   // یوتیوب هم از موتور undici و «حالت تغییر IP» عبور می‌کند (قبلاً fetch خام بود)
-  const yf = (url, opts) => doFetchStream(url, { ...(opts || {}), dispatcher: activeDispatcher() }, TIMEOUT_MS);
+  const yf = async (url, opts) => doFetchStream(url, { ...(opts || {}), dispatcher: await activeDispatcher() }, TIMEOUT_MS);
   if (p === '/yt/' || p === '/yt') return sendHtml(res, 200, ytHomePage());
   if (p === '/yt/watch') {
     const v = (u.searchParams.get('v') || '').trim();
@@ -1112,7 +1232,7 @@ async function handle(req, res) {
   /* حالت SPA: ناوبری با پرچم pxo → سند در «مسیر واقعی» خودش سرو می‌شود
      (کوکی مبدأ فعال) تا مسیریابی تک‌صفحه‌ای سایت‌ها درست کار کند. */
   if (pxoNav && (req.method === 'GET' || req.method === 'HEAD') && isDocReq
-      && !RESERVED_PATH_CHECK(turl.pathname)
+      && !isReservedPath(turl.pathname)
       && /text\/html/.test(req.headers['accept'] || '*/*')) {
     res.writeHead(302, {
       location: turl.pathname + turl.search,
@@ -1150,12 +1270,24 @@ server.on('error', (err) => {
   console.error('خطای سرور:', err);
 });
 
+/* v5 / S9 / ADR-6: خط‌مشی اجرای بدون رمز — fail-closed.
+ * اگر REQUIRE_AUTH=true (در render.yaml/Dockerfile ست می‌شود) و NODE_ENV=production
+ * و رمزی تنظیم نشده باشد، سرور عمداً بالا نمی‌آید: استقرار عمومیِ بی‌رمز یعنی
+ * هر کسی می‌تواند از سرور و IPِ آن به‌عنوان پروکسی باز استفاده کند.
+ * بدون REQUIRE_AUTH فقط هشدار می‌دهیم تا اجرای محلی/تست بی‌دردسر بماند. */
+if (String(process.env.REQUIRE_AUTH || '').toLowerCase() === 'true' && !PASSWORD) {
+  console.error('خطای پیکربندی: REQUIRE_AUTH=true است ولی PROXY_PASSWORD تنظیم نشده است.');
+  console.error('برای اجرا، PROXY_PASSWORD (و در صورت تمایل PX_SESSION_SECRET) را به‌عنوان متغیر محیطی بدهید.');
+  process.exit(1);
+}
+
 server.listen(PORT, () => {
   console.log('وب‌پروکسی شخصی (مرورگر پروکسی) اجرا شد.');
   console.log('  آدرس محلی: http://localhost:' + PORT);
   console.log('  موتور سرعت: ' + (UNDICI ? 'undici (اتصال زنده ۶۰ث)' : 'fetch پیش‌فرض'));
   console.log('  تغییر IP خروجی: ' + (UNDICI ? 'فعال — مستقیم / چرخش خودکار / پروکسی دستی' : 'غیرفعال (undici نصب نیست)'));
   console.log('  کش: حداکثر ' + Math.round(CACHE_MAX_BYTES / 1048576) + 'MB (آیتم: ' + Math.round(CACHE_ITEM_MAX / 1048576) + 'MB)');
+  console.log('  احراز هویت: توکن امضاشده HMAC (ADR-2)' + (SESSION_SECRET ? ' + PX_SESSION_SECRET' : ''));
   if (PASSWORD) console.log('  قفل رمز: فعال');
-  else console.log('  هشدار: رمزی تنظیم نشده؛ برای سرور عمومی PROXY_PASSWORD را تنظیم کنید.');
+  else console.log('  هشدار: رمزی تنظیم نشده؛ برای سرور عمومی PROXY_PASSWORD را تنظیم کنید (با REQUIRE_AUTH=true اجباری می‌شود).');
 });

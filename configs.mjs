@@ -306,23 +306,45 @@ function cfgRateLimited(ip) {
 
 const FETCH_TIMEOUT = 25000;
 
-async function fetchSub(key, url) {
+/* v5/S6: ریدایرکت‌ها دستی و با اعتبارسنجیِ «هر پرش» دنبال می‌شوند — قبلاً
+ * redirect:'follow' بود و مبدأ می‌توانست به آدرس داخلی/خصوصی هدایت کند.
+ * opts.dispatcher (فقط Node) همان Agent پین‌شده است (S5). */
+const CFG_HOPS = 5;
+
+async function fetchSub(key, url, opts) {
   const t0 = Date.now();
+  const dispatcher = opts && opts.dispatcher ? opts.dispatcher : undefined;
+  let u = url;
   let resp;
-  try {
-    resp = await fetch(url, {
-      headers: {
-        'user-agent': UA,
-        'accept': 'text/plain,*/*;q=0.8',
-      },
-      redirect: 'follow',
-      signal: cfgSignal(FETCH_TIMEOUT),
-    });
-  } catch (e) {
-    const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
-    throw new Error(aborted ? 'پاسخ گیت‌هاب بیش از ۲۵ ثانیه طول کشید.' : 'اتصال به گیت‌هاب برقرار نشد.');
+  for (let hop = 0; hop <= CFG_HOPS; hop++) {
+    const safe = safeSubUrl(u); // هر پرش هم از نظر SSRF چک می‌شود
+    if (!safe) throw new Error('مقصد ریدایرکت مجاز نیست.');
+    u = safe;
+    try {
+      resp = await fetch(u, {
+        headers: {
+          'user-agent': UA,
+          'accept': 'text/plain,*/*;q=0.8',
+        },
+        redirect: 'manual',
+        signal: cfgSignal(FETCH_TIMEOUT),
+        ...(dispatcher ? { dispatcher } : {}),
+      });
+    } catch (e) {
+      const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
+      throw new Error(aborted ? 'پاسخ منبع بیش از ۲۵ ثانیه طول کشید.' : 'اتصال به منبع برقرار نشد.');
+    }
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) break;
+      try { u = new URL(loc, u).href; } catch (_) { throw new Error('آدرس ریدایرکت خراب است.'); }
+      try { if (resp.body) await resp.body.cancel(); } catch (_) { /* بسته */ }
+      continue;
+    }
+    break;
   }
-  if (!resp.ok) throw new Error('گیت‌هاب کد ' + resp.status + ' برگرداند.');
+  if (!resp) throw new Error('دریافت منبع ممکن نشد.');
+  if (!resp.ok) throw new Error('منبع کد ' + resp.status + ' برگرداند.');
   let buf;
   try { buf = await resp.arrayBuffer(); } catch (_) { throw new Error('بدنه‌ی پاسخ خوانده نشد.'); }
   if (buf.byteLength === 0) throw new Error('پاسخ خالی بود.');
@@ -336,10 +358,10 @@ async function fetchSub(key, url) {
   return { parsed, ms: Date.now() - t0 };
 }
 
-async function getSub(key, url) {
+async function getSub(key, url, opts) {
   const hit = cacheGet(key);
   if (hit) return { parsed: hit.parsed, ms: 0, cached: true, at: hit.at };
-  const out = await fetchSub(key, url);
+  const out = await fetchSub(key, url, opts);
   return { ...out, cached: false };
 }
 
@@ -381,7 +403,7 @@ export function configsPage() {
  * @param {URL} url شیء URL کامل درخواست
  * @param {string} cip IP کاربر (برای محدودیت نرخ؛ خالی = بدون محدودیت)
  */
-export async function handleConfigs(url, cip) {
+export async function handleConfigs(url, cip, opts) {
   let path;
   try { path = decodeURI(url.pathname); } catch (_) { path = url.pathname; }
   if (path !== '/configs' && path !== '/api/configs') return null;
@@ -428,7 +450,7 @@ export async function handleConfigs(url, cip) {
 
   let sub;
   try {
-    sub = await getSub(key, target);
+    sub = await getSub(key, target, opts);
   } catch (e) {
     return cfgJson({ ok: false, error: String(e && e.message || e), src: label }, 502);
   }

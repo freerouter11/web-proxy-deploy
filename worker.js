@@ -21,6 +21,7 @@ import {
   esc, parseCookies, normalizeTarget, isBlockedHost, createCookieJar,
   page, loginPage, errorPage, notFoundPage,
   rewriteHtml, rewriteCss,
+  isReservedPath, cacheTtlOf, createAuthToken, verifyAuthToken, shellRequestOk, securityHeaders,
   ytPlayerInfo, ytSearch, ytPlaylist, ytRouteFor, hlsRewrite, isGooglevideo,
   ytHomePage, ytSearchPage, ytPlaylistPage, ytPlayerPage,
   shellPage, newtabPage,
@@ -29,8 +30,8 @@ import { handleRemote } from './remote.mjs';
 import { handleConfigs } from './configs.mjs';
 import { HLS_JS } from './assets.js';
 
-/* مسیرهای رزروشده‌ی داخلی — در حالت SPA نباید به کوکی مبدأ برند */
-const RESERVED_PATH = /^(\/$|\/newtab$|\/remote$|\/configs$|\/yt(?:\/|$)|\/login$|\/logout$|\/health$|\/favicon\.ico$|\/assets\/|\/api\/|\/_ip|\/proxy$|\/shot$|\/__)/i;
+/* مسیرهای رزروشده‌ی داخلی — در حالت SPA نباید به کوکی مبدأ برند
+ * (v5/ADR-5: تعریف محلی حذف شد — تک‌منبعِ حقیقت isReservedPath در lib.mjs؛ S8) */
 
 /* --------------------------- کش Cloudflare --------------------------- */
 
@@ -39,21 +40,30 @@ const CACHE_TYPES = /^(image\/|video\/|audio\/|font\/|text\/css|application\/jav
 // سقف بازنویسی روی ورکر: پلن رایگان سهم CPU کمی دارد؛ ۱۵MB ریسک بود.
 const WORKER_REWRITE_MAX = 4 * 1024 * 1024;
 
-function cacheTtlOf(resp) {
-  const cc = resp.headers.get('cache-control') || '';
-  const m = /max-age\s*=\s*(\d+)/i.exec(cc);
-  if (m) return Math.min(Number(m[1]) || 1800, 21600);
-  return 1800;
-}
+/* (v5/S16: تعریف محلی cacheTtlOf حذف شد — نسخه‌ی مشترکِ lib.mjs حالا
+ * no-store/no-cache/private مبدأ را هم رعایت می‌کند؛ TTL صفر = ذخیره نکن.) */
 
-function html(status, body) {
-  return new Response(body, {
-    status,
+/* پاسخ 429 استاندارد برای مسیرهای remote — سوچه‌ی مشترک با server.js (v5/S7) */
+function jsonRespRateLimited() {
+  return new Response(JSON.stringify({ ok: false, error: 'درخواست‌های زیاد؛ کمی صبر کن.' }), {
+    status: 429,
     headers: {
-      'content-type': 'text/html; charset=utf-8',
+      'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
       'x-robots-tag': 'noindex',
     },
+  });
+}
+
+function html(status, body) {
+  // v5/S14: هدرهای سخت‌کننده روی صفحات خود برنامه (شل/لاگین/خطا)
+  return new Response(body, {
+    status,
+    headers: securityHeaders({
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-robots-tag': 'noindex',
+    }),
   });
 }
 
@@ -74,8 +84,14 @@ function newSid() {
 
 /* ------------------- محدودیت نرخ (حافظه‌ی isolate) ------------------- */
 
-const RATE_LIMIT = 300;      // در دقیقه برای هر IP — با env قابل تغییر نیست (ورکر بدون KV)
-const IP_RATE_LIMIT = 30;
+/* v5/S12: سقف‌ها داخل fetch از env خوانده می‌شوند (متغیرهای Worker:
+   RATE_LIMIT_PER_MIN / IP_API_LIMIT_PER_MIN / REMOTE_API_LIMIT_PER_MIN) —
+   قبلاً ثابت بودند و تغییرشان نیازمند تغییر کد بود. */
+function envLimit(env, name, dflt) {
+  const n = Number((env && env[name]) || dflt);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+
 const buckets = new Map();   // "zone|ip" -> {t, n}
 function rateLimited(ip, zone, limit) {
   const k = zone + '|' + ip;
@@ -112,10 +128,17 @@ async function safeEq(a, b) {
   return (await d(a)) === (await d(b));
 }
 
-async function authValue(env) {
-  const data = new TextEncoder().encode('web-proxy-auth-v1:' + String((env && env.PROXY_PASSWORD) || ''));
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+/* v5/S3/ADR-2: کوکی احراز هویت حالا توکن امضاشده‌ی nonce.exp.sig است (تابع
+ * مشترک lib.mjs) — قبلاً مقدار ایستای SHA-256(رمز) بود که: (۱) یک بار لو شود
+ * تا ۳۰ روز معتبر است، (۲) قابل ابطال نیست، (۳) آفلاین قابل brute-force به
+ * خود رمز است. «خروج از همه دستگاه‌ها» = تغییر رمز یا PX_SESSION_SECRET. */
+function sessionSecret(env) {
+  return String((env && env.PX_SESSION_SECRET) || '').trim();
+}
+
+async function authOk(request, env, password) {
+  const cookies = parseCookies(request.headers.get('cookie') || '');
+  return await verifyAuthToken(cookies[AUTH_COOKIE], password, sessionSecret(env));
 }
 
 async function handleLogin(request, env, password, ip) {
@@ -126,12 +149,13 @@ async function handleLogin(request, env, password, ip) {
   try { const fd = await request.formData(); pass = String(fd.get('password') || ''); } catch (_) { /* خالی */ }
   if (await safeEq(pass, password)) {
     loginFails.delete(ip);
+    const token = await createAuthToken(password, sessionSecret(env));
     return new Response(null, {
       status: 302,
-      headers: {
+      headers: securityHeaders({
         'location': '/',
-        'set-cookie': AUTH_COOKIE + '=' + (await authValue(env)) + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000',
-      },
+        'set-cookie': AUTH_COOKIE + '=' + token + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000',
+      }),
     });
   }
   const e = loginFails.get(ip) || { n: 0, at: Date.now() };
@@ -154,9 +178,14 @@ export default {
       const cip = request.headers.get('cf-connecting-ip') || 'local';
       const sid = sidOf(request);
       const selfHost = url.host;
+      const LIMITS = {
+        px: envLimit(env, 'RATE_LIMIT_PER_MIN', 300),      // v5/S12
+        ip: envLimit(env, 'IP_API_LIMIT_PER_MIN', 30),
+        remote: envLimit(env, 'REMOTE_API_LIMIT_PER_MIN', 30), // v5/S7
+      };
 
       // محدودیت نرخ کلی (پروکسی + API) — ضد سوءاستفاده
-      if (rateLimited(cip, 'px', RATE_LIMIT)) {
+      if (rateLimited(cip, 'px', LIMITS.px)) {
         return html(429, errorPage(429, 'درخواست‌های زیادی می‌فرستی؛ یک دقیقه صبر کن.', ''));
       }
 
@@ -165,10 +194,9 @@ export default {
       // اگر پشت قفل رمز بود، با فعال‌شدن رمز همه‌ی لایه‌ها «مرده» دیده می‌شدند)
       if (path === '/health') return new Response('ok', { status: 200, headers: { 'access-control-allow-origin': '*' } });
 
-      // قفل رمز
+      // قفل رمز (v5/S3: توکن امضاشده — ADR-2)
       if (PASSWORD) {
-        const cookies = parseCookies(request.headers.get('cookie') || '');
-        if (cookies[AUTH_COOKIE] !== (await authValue(env))) {
+        if (!(await authOk(request, env, PASSWORD))) {
           if (url.pathname === '/login') {
             if (request.method === 'POST') return handleLogin(request, env, PASSWORD, cip);
             return html(200, loginPage(false));
@@ -183,17 +211,22 @@ export default {
         const sc = [SID_COOKIE + '=' + (sid || newSid()) + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000'];
         return new Response(shellPage(!!PASSWORD), {
           status: 200,
-          headers: {
+          headers: securityHeaders({ // v5/S14
             'content-type': 'text/html; charset=utf-8',
             'cache-control': 'no-store',
             'x-robots-tag': 'noindex',
             'set-cookie': sc,
-          },
+          }),
         });
       }
       if (path === '/newtab') return html(200, newtabPage());
-      /* ---------- مرورگر تصویری (ریموت) ---------- */
+      /* ---------- مرورگر تصویری (ریموت) ----------
+       * v5/S7: /api/nav و /shot محدودیت نرخ مستقل دارند (زنجیره‌ی سنگین
+       * واکشی/عکس‌گیری ثالث). */
       if (path === '/remote' || path === '/api/nav' || path === '/shot') {
+        if (path !== '/remote' && rateLimited(cip, 'remote', LIMITS.remote)) {
+          return jsonRespRateLimited();
+        }
         const r = await handleRemote(url);
         if (r) return r;
       }
@@ -204,18 +237,23 @@ export default {
       }
       /* لایه‌ی Cloudflare نمی‌تواند از پروکسی خروجی استفاده کند؛ پنل «تغییر IP»
          این را می‌بیند و کاربر را به لایه‌ی Node (Railway/Render) راهنمایی می‌کند.
-         قفل Origin: CORS باز حذف شد — سایت‌های دیگر به این API دسترسی ندارند. */
+         v5/S1: دروازه‌ی CSRF مشترک (shellRequestOk، ADR-1) — قبلاً فقط Origin
+         چک می‌شد که صفحه‌ی مقصدِ هم‌مبدأ هم می‌توانست عبور کند. POST فقط از
+         صفحات خودِ شل پذیرفته می‌شود (Referer مسیر شل + Sec-Fetch-Site + Origin).
+         v5/S12: سقف نرخ این زون هم از env خوانده می‌شود. */
       if (path === '/_ip' || path === '/_ip/rotate' || path === '/_ip/mode' || path === '/_ip/test') {
         const ipJson = {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
         };
         if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: ipJson });
+        if (rateLimited(cip, 'ip', LIMITS.ip)) {
+          return new Response(JSON.stringify({ ok: false, error: 'درخواست‌های زیاد؛ کمی صبر کن.' }), { status: 429, headers: ipJson });
+        }
         if (request.method === 'POST') {
-          // فقط مبدأ خود سرور (پنل پوسته از طریق /proxy خودش می‌رود)
-          const orig = request.headers.get('origin');
-          if (orig) {
-            try { if (new URL(orig).host !== selfHost) return new Response('forbidden origin', { status: 403, headers: ipJson }); } catch (_) { return new Response('forbidden origin', { status: 403, headers: ipJson }); }
+          const gh = (n) => request.headers.get(n);
+          if (!shellRequestOk(gh, selfHost)) {
+            return new Response(JSON.stringify({ ok: false, error: 'درخواست فقط از صفحات خود برنامه پذیرفته می‌شود.' }), { status: 403, headers: ipJson });
           }
         }
         if (path === '/_ip/test') {
@@ -361,7 +399,7 @@ export default {
          (کوکی مبدأ فعال) تا مسیریابی تک‌صفحه‌ای سایت‌ها (بی‌بی‌سی، DW و…)
          location.pathname را درست ببینند. فقط برای مسیرهای غیررزرو. */
       if (pxoNav && (request.method === 'GET' || request.method === 'HEAD') && isDocReq
-          && !RESERVED_PATH.test(turl.pathname)
+          && !isReservedPath(turl.pathname)
           && /text\/html/.test(request.headers.get('accept') || '*/*')) {
         try {
           const rh = new Headers({
@@ -387,6 +425,15 @@ function faviconSvg() {
 }
 
 /* ------------------------- پروکسی HLS یوتیوب ------------------------- */
+
+/* v5: لایه‌ی Deno (deno/main.js) ctx را undefined می‌فرستاد و ctx.waitUntil
+ * کرش می‌داد؛ این پوشش امن است — اگر waitUntil نبود، Promise خودش بی‌صدا اجرا می‌شود. */
+function safeWait(ctx, p) {
+  try {
+    if (ctx && typeof ctx.waitUntil === 'function') return ctx.waitUntil(p);
+  } catch (_) { /* پایین */ }
+  try { if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (_) { /* نادیده */ }
+}
 
 async function hlsFetch(request, u, ctx) {
   const headers = {
@@ -448,7 +495,7 @@ async function hlsFetch(request, u, ctx) {
     if (len > 0 && len <= 24 * 1024 * 1024) {
       const ttl = Math.min(cacheTtlOf(resp), 21600);
       const buf = await resp.arrayBuffer();
-      ctx.waitUntil(CACHE.put(key, new Response(buf.slice(0), {
+      safeWait(ctx, CACHE.put(key, new Response(buf.slice(0), {
         status: 200,
         headers: { 'content-type': ctype, 'cache-control': 'public, max-age=' + ttl },
       })).catch(() => {}));
@@ -482,8 +529,13 @@ async function proxyFetch(request, targetUrl, ctx, sid, originMode) {
   if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) method = 'GET';
 
   /* کش کوتاه صفحه (۳۰ ثانیه): باز کردن دوباره‌ی همین صفحه بدون رفت‌وبرگشت به مبدأ و بدون بازنویسی مجدد.
-     فقط صفحات عمومی کش می‌شوند (بدون کوکی شخصی و بدون set-cookie مبدأ). */
-  if (method === 'GET' && CACHE) {
+     فقط صفحات عمومی کش می‌شوند (بدون کوکی شخصی و بدون set-cookie مبدأ).
+     v5/S4: اگر این نشست کوکی مبدأ برای این سایت دارد (ورودشده)، از کش عمومی
+     هم بازخوانی نمی‌کنیم تا محتوای شخصی کاربر جای محتوای عمومی ننشیند و
+     برعکس محتوای شخصیِ ذخیره‌شده به دیگران نرسد (ADR-3). */
+  let hasPersonalCookies = false;
+  try { hasPersonalCookies = !!jar.cookie(sid, new URL(targetUrl).origin); } catch (_) { /* نادیده */ }
+  if (method === 'GET' && CACHE && !hasPersonalCookies) {
     try {
       const hit = await CACHE.match(new Request('https://pxcache.internal/page-v44/' + targetUrl));
       if (hit) {
@@ -538,7 +590,8 @@ async function proxyFetch(request, targetUrl, ctx, sid, originMode) {
     }
 
     // کش فایل‌های ایستا (عکس/فونت/اسکریپت/ویدیو) — سرعت بارگیری مجدد چند برابر
-    const isGet = method === 'GET' && !range && hop === 0;
+    // v5/S4: درخواستِ شخصی (کوکی مبدأ دارد) کش عمومی را نه می‌خواند نه می‌نویسد
+    const isGet = method === 'GET' && !range && hop === 0 && !personalized;
     if (isGet && CACHE) {
       try {
         const key = new Request('https://pxcache.internal/static/' + url);
@@ -627,28 +680,32 @@ async function proxyFetch(request, targetUrl, ctx, sid, originMode) {
     // ایراد قبلی: پاسخِ ذخیره‌شده cache-control نداشت → TTL پیش‌فرضِ کلادفلر (~۲ ساعت)
     // یعنی صفحات قدیمی ساعت‌ها می‌ماندند و دیپلوی‌های جدید دیر اثر می‌کردند.
     // نسخه‌ی کلید (v44) با هر تغییرِ پچ کلاینت عوض می‌شود تا کل کشِ قدیمی بی‌اثر شود.
+    // v5/S4: مبدأِ no-store/private هم رعایت می‌شود (cacheTtlOf مشترک؛ TTL=0 → ذخیره نکن)
     if (isHtml && method === 'GET' && CACHE && resp.status === 200 && !personalized
-      && !resp.headers.get('set-cookie') && text.length <= 768 * 1024 && !/https?:\/\/[^/@]+@/.test(targetUrl)) {
+      && !resp.headers.get('set-cookie') && cacheTtlOf(resp.headers) > 0
+      && text.length <= 768 * 1024 && !/https?:\/\/[^/@]+@/.test(targetUrl)) {
       const mk = () => new Response(text, {
         headers: { 'content-type': 'text/html; charset=utf-8', 'x-px-final': finalUrl, 'cache-control': 'public, max-age=30' },
       });
       out.set('x-px-cache', 'MISS');
-      ctx.waitUntil(CACHE.put(new Request('https://pxcache.internal/page-v44/' + targetUrl), mk()).catch(() => {}));
+      safeWait(ctx, CACHE.put(new Request('https://pxcache.internal/page-v44/' + targetUrl), mk()));
       if (finalUrl !== targetUrl) {
-        ctx.waitUntil(CACHE.put(new Request('https://pxcache.internal/page-v44/' + finalUrl), mk()).catch(() => {}));
+        safeWait(ctx, CACHE.put(new Request('https://pxcache.internal/page-v44/' + finalUrl), mk()));
       }
     }
     return new Response(text, { status: resp.status, headers: out });
   }
 
   // محتوای باینری/ایستا: جریانی + کش ایستاها برای سرعت
-  const isGet2 = method === 'GET' && !request.headers.get('range');
-  if (isGet2 && CACHE && resp.status === 200 && CACHE_TYPES.test(ctype) && !resp.headers.get('set-cookie')) {
+  // v5/S4: پاسخ‌های شخصی (کوکی ارسال‌شده) و مبدأِ no-store/private ذخیره نمی‌شوند
+  const isGet2 = method === 'GET' && !request.headers.get('range') && !personalized;
+  if (isGet2 && CACHE && resp.status === 200 && CACHE_TYPES.test(ctype) && !resp.headers.get('set-cookie')
+      && cacheTtlOf(resp.headers) > 0) {
     const len = Number(resp.headers.get('content-length') || '0');
     if (len > 0 && len <= 24 * 1024 * 1024) {
       const ttl = cacheTtlOf(resp);
       const buf = await resp.arrayBuffer();
-      ctx.waitUntil(CACHE.put(new Request('https://pxcache.internal/static/' + url), new Response(buf.slice(0), {
+      safeWait(ctx, CACHE.put(new Request('https://pxcache.internal/static/' + url), new Response(buf.slice(0), {
         status: 200,
         headers: { 'content-type': ctype, 'cache-control': 'public, max-age=' + ttl },
       })).catch(() => {}));

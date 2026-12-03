@@ -16,3 +16,8 @@ services:
       # بودجه‌ی کش درون‌حافظه‌ای (محافظه‌کارانه برای پلن رایگان)
       - key: CACHE_MB
         value: "64"
+      # (v5) برای عمومی‌کردن سرور: PROXY_PASSWORD + PX_SESSION_SECRET را در
+      # داشبورد Render به‌صورت Secret اضافه کن و REQUIRE_AUTH را true کن —
+      # با رمز خالی، سرور عمداً بالا نمی‌آید (fail-closed، ADR-6).
+      # - key: REQUIRE_AUTH
+      #   value: "true"

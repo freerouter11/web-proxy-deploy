@@ -1,0 +1,38 @@
+name: Tests
+
+# v5: هر تغییر در منطق مشترک/سرور/ورکر باید از سه سوئیت تست رد شود —
+# «هر ادعای رفع مشکل باید با تست اثبات شود». (ADR-5)
+on:
+  push:
+    branches: [main]
+    paths: ['lib.mjs', 'server.js', 'worker.js', 'remote.mjs', 'configs.mjs', 'scripts/**', '.github/workflows/tests.yml']
+  pull_request:
+    paths: ['lib.mjs', 'server.js', 'worker.js', 'remote.mjs', 'configs.mjs', 'scripts/**', '.github/workflows/tests.yml']
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      - name: Syntax check (همه‌ی ماژول‌ها)
+        run: node --check lib.mjs && node --check server.js && node --check worker.js && node --check remote.mjs && node --check configs.mjs
+
+      - name: Unit tests — منطق امنیتی v5 (توکن/CSRF/کش/مسیر رزرو)
+        run: node scripts/unit.mjs
+
+      - name: Smoke tests — سرور Node (SSRF/نشست‌ها/CSRF/کش/ورود/fail-closed)
+        run: node scripts/smoke.mjs
+
+      - name: Worker runtime tests — توازن Cloudflare Workers
+        run: node scripts/worker-test.mjs
+
+      - name: Build worker bundle + validation (S11)
+        run: node scripts/build-worker-bundle.mjs

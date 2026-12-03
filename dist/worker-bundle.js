@@ -305,8 +305,160 @@ function faviconResponse() {
 
 /* ------------------------ بازنویسی آدرس‌ها ------------------------ */
 
-/* آیا مسیری از مسیرهای داخلی خود پروکسی است؟ (در حالت SPA نباید به کوکی مبدأ برود) */
-const RESERVED_PATH_RE = /^(\/$|\/newtab$|\/remote$|\/configs$|\/yt(?:\/|$)|\/login$|\/logout$|\/health$|\/favicon\.ico$|\/assets\/|\/api\/|\/_ip|\/proxy$|\/shot$|\/__)/i;
+/* آیا مسیری از مسیرهای داخلی خود پروکسی است؟ (در حالت SPA نباید به کوکی مبدأ برود)
+ * تک‌منبعِ حقیقت (ADR-5): server.js و worker.js هم دقیقاً همین تابع را می‌گیرند.
+ * قبلاً سه کپیِ کمی متفاوت از این الگو در سه فایل بود — ریسک واگرایی runtimeها. */
+const RESERVED_PATH_RE = /^(\/index\.html$|\/$|\/newtab$|\/remote$|\/configs$|\/yt(?:\/|$)|\/login$|\/logout$|\/health$|\/favicon\.ico$|\/assets\/|\/api\/|\/_ip|\/proxy$|\/shot$|\/__)/i;
+
+function isReservedPath(p) {
+  return RESERVED_PATH_RE.test(String(p || ''));
+}
+
+/* ------------------- امنیت مشترک runtimeها (v5) -------------------
+ * توابع زیر بین Node و Cloudflare Workers مشترک‌اند و رفتار یکسان می‌سازند:
+ *   1) cacheTtlOf        — TTL کش از cache-control مبدأ (با احترام به no-store/private)
+ *   2) createAuthToken/  — کوکی احراز هویت امضاشده با HMAC + انقضا (ADR-2)
+ *      verifyAuthToken
+ *   3) shellRequestOk    — دروازه‌ی CSRF برای POSTهای وضعیت‌تغییردهنده (ADR-1)
+ */
+
+/* هدر را از دو شکل رایج (Headers استاندارد یا آبجکت ساده) بخوان */
+function hget(headers, name) {
+  const k = String(name).toLowerCase();
+  if (headers && typeof headers.get === 'function') return headers.get(k) || headers.get(name) || null;
+  if (headers && k in headers) return headers[k];
+  if (headers && name in headers) return headers[name];
+  return null;
+}
+
+/*
+ * TTL کش — از مبدأ خوانده می‌شود:
+ *   - no-store / no-cache / private → 0 (هرگز کش عمومی نشود — ADR-3)
+ *   - max-age → با سقف 6 ساعت
+ *   - پیش‌فرض 30 دقیقه
+ * قبلاً این تابع دو کپی (server/worker) داشت و no-store/private را نادیده می‌گرفت.
+ */
+function cacheTtlOf(headers) {
+  const cc = String(hget(headers, 'cache-control') || '').toLowerCase();
+  if (/no-store|no-cache|(^|[^\w])private/.test(cc)) return 0;
+  const m = /max-age\s*=\s*(\d+)/i.exec(cc);
+  if (m) return Math.min(Number(m[1]) || 1800, 21600);
+  return 1800;
+}
+
+/*
+ * توکن احراز هویت (ADR-2) — به‌جای مقدار ایستا:
+ *   token = nonce(16B) . exp(unix) . sig
+ *   sig  = HMAC-SHA256(key, nonce + '.' + exp)
+ *   key  = SHA-256('px-kdf:' + PX_SESSION_SECRET + ':' + password)
+ * ویژگی‌ها:
+ *   - هر ورود مقدار یکتا (nonce تصادفی)
+ *   - انقضای اجباری (اینجا ۳۰ روز)
+ *   - جعل بدون دانستن رمز/سیکرت ممکن نیست؛ توکن لو‌شده رمز را فاش نمی‌کند
+ *   - «خروج از همه دستگاه‌ها» = تغییر رمز یا PX_SESSION_SECRET
+ * از WebCrypto استفاده می‌کند که در Node (globalThis.crypto) و Workers یکسان است.
+ */
+const AUTH_TTL_SEC = 30 * 24 * 3600;
+
+async function _authKeyReal(password, secret) {
+  const enc = new TextEncoder();
+  const material = await crypto.subtle.digest('SHA-256', enc.encode('px-kdf:' + String(secret || '') + ':' + String(password || '')));
+  return crypto.subtle.importKey('raw', material, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+
+async function createAuthToken(password, secret, ttlSec) {
+  const nonce = crypto.getRandomValues(new Uint8Array(16));
+  const nonceHex = [...nonce].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const exp = Math.floor(Date.now() / 1000) + (ttlSec || AUTH_TTL_SEC);
+  const payload = nonceHex + '.' + exp;
+  const key = await _authKeyReal(password, secret);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  const sigHex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return payload + '.' + sigHex;
+}
+
+async function verifyAuthToken(token, password, secret, nowSec) {
+  const t = String(token || '');
+  const m = /^([0-9a-f]{32})\.(\d+)\.([0-9a-f]{64})$/.exec(t);
+  if (!m) return false;
+  const payload = m[1] + '.' + m[2];
+  const exp = Number(m[2]);
+  if (!Number.isFinite(exp) || (nowSec || Math.floor(Date.now() / 1000)) >= exp) return false;
+  try {
+    const key = await _authKeyReal(password, secret);
+    const sigBytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) sigBytes[i] = parseInt(m[3].slice(i * 2, i * 2 + 2), 16);
+    return await crypto.subtle.verify('HMAC', key, sigBytes, new TextEncoder().encode(payload));
+  } catch (_) { return false; }
+}
+
+/*
+ * دروازه‌ی CSRF برای POSTهای وضعیت‌تغییردهنده (ADR-1).
+ *
+ * مسئله: صفحه‌ی مقصد بعد از پروکسی «هم‌مبدأ» با شل است؛ Origin-check تنها نمی‌تواند
+ * آن را از شل تشخیص دهد. سیگنال جعل‌ناپذیرِ مرورگر، Referer است: سند مقصد هرگز
+ * نمی‌تواند از مسیر رزروشده‌ی شل سرو شود (RESERVED_PATH تضمین می‌کند).
+ *
+ * قواعد پذیرش POST:
+ *   1) Sec-Fetch-Site اگر حاضر است → فقط same-origin/none (جعل‌ناپذیر).
+ *   2) Origin اگر حاضر است → میزبانش همان سرور باشد.
+ *   3) Referer اگر حاضر است → میزبان همان سرور و مسیرش فقط مسیر شل
+ *      (/, /index.html, /newtab).
+ *   4) Referer و Origin و Sec-Fetch همه غایب → درخواست غیرمرورگری
+ *      (curl/اپ اندروید) → قبول.
+ *   5) Referer غایب ولی Origin یا Sec-Fetch حاضر → رد (مهاجم می‌تواند
+ *      referrerPolicy:'no-referrer' بگذارد و Referer را حذف کند).
+ * @param {Function} gh  تابع (name)=>value برای خواندن هدر درخواست
+ * @param {string} selfHost میزبان خود سرور (host header)
+ */
+/* مقایسه‌ی میزبان با نرمال‌سازی پورت پیش‌فرض:
+ * URL.host پورتِ پیش‌فرضِ پروتکل را حذف می‌کند (https:443/http:80) ولی هدر
+ * Host/Origin ممکن است با پورت بیاید — هر دو طرف نرمال می‌شوند تا مقایسه درست باشد. */
+function hostMatches(candidate, selfHost) {
+  try {
+    const u = new URL(candidate);
+    let self = String(selfHost || '').trim().toLowerCase();
+    if (u.protocol === 'https:' && self.endsWith(':443')) self = self.slice(0, -4);
+    else if (u.protocol === 'http:' && self.endsWith(':80')) self = self.slice(0, -3);
+    return u.host === self;
+  } catch (_) { return false; }
+}
+
+function shellRequestOk(gh, selfHost) {
+  const origin = gh('origin');
+  const sfs = gh('sec-fetch-site');
+  const referer = gh('referer');
+
+  // 1) Sec-Fetch-Site (در مرورگرهای مدرن جعل‌ناپذیر است)
+  if (sfs && sfs !== 'same-origin' && sfs !== 'none') return false;
+
+  // 4) درخواست غیرمرورگری (curl/اپ اندروید) یا ناوبری کاربر (Sec-Fetch-Site: none
+  //    = تایپ مستقیم/بوکمارک) — هیچ‌کدام از صفحه‌ی مقصد سرچشمه نمی‌گیرند و
+  //    Sec-Fetch قابل جعل توسط صفحه نیست.
+  if (!origin && !referer && (!sfs || sfs === 'none')) return true;
+
+  if (origin && !hostMatches(origin, selfHost)) return false;
+
+  // 5) بافت مرورگری ولی بدون Referer → رد
+  if (!referer) return false;
+
+  // 3) Referer باید صفحه‌ی شل باشد
+  try {
+    const ru = new URL(referer);
+    if (!hostMatches(referer, selfHost)) return false;
+    const p = ru.pathname === '/index.html' ? '/' : ru.pathname;
+    return p === '/' || p === '/newtab';
+  } catch (_) { return false; }
+}
+
+/* هدرهای سخت‌کننده برای صفحات خودِ برنامه (شل/لاگین/خطا) */
+function securityHeaders(extra) {
+  const h = extra || {};
+  h['x-content-type-options'] = 'nosniff';
+  h['referrer-policy'] = 'same-origin';   // Referer برای POSTهای مدیریتی لازم است؛ cross-origin حذف می‌شود
+  h['x-robots-tag'] = 'noindex';
+  return h;
+}
 
 function proxiedPath(u, base, opts) {
   if (u === null || u === undefined) return null;
@@ -1082,12 +1234,16 @@ body{display:flex;flex-direction:column;background:#0b1220;color:#e7edf8;
 #newtab{width:30px;height:30px;border-radius:8px;border:0;background:#131f39;color:#7dd3fc;
   font-size:17px;cursor:pointer;flex:0 0 auto;font-family:inherit}
 #newtab:hover{background:#1a2a4d}
+#newtab:active{transform:scale(.92)}
+.pbtn:active{transform:scale(.97)}
+.mi:active{background:#1c2b4a}
 /* --- نوار ابزار --- */
 #toolbar{display:flex;align-items:center;gap:5px;padding:7px 10px;background:#0b1220;
   border-bottom:1px solid #1b2740;flex-wrap:nowrap}
 .nbtn{width:40px;height:40px;border-radius:10px;border:0;background:transparent;color:#a9bcd9;
   cursor:pointer;font-size:15px;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center}
 .nbtn:hover{background:#131f39;color:#e7edf8}
+.nbtn:active{background:#1a2947;transform:scale(.94)}
 .nbtn.dis{opacity:.3;cursor:default}
 .nbtn.dis:hover{background:transparent;color:#a9bcd9}
 #addr{flex:1;min-width:80px;padding:11px 16px;border-radius:20px;border:1px solid #24334f;
@@ -1927,11 +2083,13 @@ select{padding:15px 6px;border-radius:26px;border:1px solid #2a3a5c;background:r
 button{padding:15px 26px;border-radius:26px;border:0;background:linear-gradient(135deg,#0ea5e9,#22d3ee);
   color:#04121f;font-size:15px;font-weight:700;cursor:pointer;font-family:inherit}
 button:hover{filter:brightness(1.1)}
+button:active{filter:brightness(.92);transform:scale(.97)}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(102px,1fr));gap:12px}
 .tile{display:flex;flex-direction:column;align-items:center;gap:9px;padding:15px 6px;border-radius:14px;
   background:rgba(17,26,46,.7);border:1px solid #1d2a44;cursor:pointer;color:#c7d5ee;font-size:12px;
   font-family:inherit;transition:transform .15s,border-color .15s}
 .tile:hover{transform:translateY(-3px);border-color:#38bdf8;color:#fff}
+.tile:active{transform:scale(.95);border-color:#38bdf8}
 .tile .ic{width:38px;height:38px;border-radius:11px;display:flex;align-items:center;justify-content:center;
   font-size:17px;font-weight:700;color:#fff}
 .hint{margin-top:30px;color:#8195b8;font-size:12px;line-height:2.2}
@@ -2050,6 +2208,11 @@ try{
  *   ۳) microlink — پشتیبان آخر (بعضی وقت‌ها 429 می‌دهد)
  *
  * مسیرها: GET /remote (صفحه) · GET /api/nav?url= (JSON لینک‌ها) · GET /shot?url=&full=
+ *
+ * v5/S5: در Node، caller می‌تواند opts.dispatcher بدهد تا واکشیِ مقصدِ کاربر
+ * از همان Agentِ با lookup پین‌شده (ضد DNS-rebinding) عبور کند. در ورکر،
+ * dispatcher داده نمی‌شود و runtime خود کلادفلر بازه‌های خصوصی را می‌بندد.
+ * v5/S7: محدودیت نرخ مستقل برای این مسیرها را caller اعمال می‌کند (server/worker).
  */
 
 
@@ -2183,10 +2346,11 @@ const NAV_TIMEOUT = 20000;
 const NAV_HOPS = 6;
 const NAV_MAX_BYTES = 3 * 1024 * 1024;
 
-async function  navInfo(raw) {
+async function  navInfo(raw, opts) {
   const t0 = Date.now();
   const target = safeTarget(raw);
   if (!target) return { ok: false, error: 'آدرس نامعتبر است — فقط http/https از سایت‌های عمومی.', ms: 0 };
+  const dispatcher = opts && opts.dispatcher ? opts.dispatcher : undefined;
 
   let u = target;
   let resp = null;
@@ -2206,6 +2370,7 @@ async function  navInfo(raw) {
           'accept-language': 'fa,fa-IR;q=0.9,en;q=0.8',
         },
         signal: tSignal(NAV_TIMEOUT),
+        ...(dispatcher ? { dispatcher } : {}), // v5/S5: در Node از Agent پین‌شده
       });
     } catch (e) {
       const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
@@ -2363,12 +2528,15 @@ async function tryMicrolink(target, full) {
     if (r.ok) {
       const j = await r.json();
       const su = j && j.data && j.data.screenshot && j.data.screenshot.url;
-      if (su) {
-        const r2 = await fetch(su, { signal: tSignal(30000) });
+      // v5/S6: آدرس عکس برگشتی از API ثالث قبل از واکشی اعتبارسنجی می‌شود —
+      // قبلاً هر URL دلخواهی بدون چک دنبال می‌شد.
+      const suSafe = su ? safeTarget(su) : null;
+      if (suSafe) {
+        const r2 = await fetch(suSafe, { signal: tSignal(30000) });
         if (r2.ok) {
           const ct = r2.headers.get('content-type') || 'image/jpeg';
           const buf = await r2.arrayBuffer();
-          if (buf.byteLength > 4000) return { buf, ct: /^image\//i.test(ct) ? ct : 'image/jpeg', src: 'microlink' };
+          if (buf.byteLength > 4000 && /^image\//i.test(ct)) return { buf, ct: ct, src: 'microlink' };
         }
       }
     }
@@ -2424,8 +2592,9 @@ function  remotePage() {
 /**
  * هندلر مشترک؛ اگر مسیر مالِ ما نبود null برمی‌گرداند.
  * @param {URL} url شیء URL کامل درخواست (path از خودش گرفته می‌شود)
+ * @param {object} [opts] v5: { dispatcher } — فقط در Node برای واکشیِ پین‌شده (S5)
  */
-async function  handleRemote(url) {
+async function  handleRemote(url, opts) {
   // مسیرهای خراب (مثل /%) اینجا هم نباید Exception بدهند — الگوی مشترک worker/server
   let path;
   try { path = decodeURI(url.pathname); } catch (_) { path = url.pathname; }
@@ -2434,7 +2603,7 @@ async function  handleRemote(url) {
   if (path === '/api/nav') {
     const q = (url.searchParams.get('url') || '').trim();
     if (!q) return jsonResp({ ok: false, error: 'پارامتر url خالی است.' });
-    const info = await navInfo(q);
+    const info = await navInfo(q, opts);
     return jsonResp(info);
   }
 
@@ -2796,7 +2965,7 @@ try{
 </body>
 </html>`;
 
-/* ================= configs.mjs — کانفیگ‌های آماده گیت‌هاب ================= */
+/* ================= configs.mjs — کانفیگ‌های آماده (گیت‌هاب) [v5: داخل باندل] ================= */
 
 /**
  * configs.mjs — «کانفیگ‌های آماده (گیت‌هاب)» — ماژول مشترک ورکر کلودفلر و سرور نود
@@ -3106,23 +3275,45 @@ function cfgRateLimited(ip) {
 
 const FETCH_TIMEOUT = 25000;
 
-async function fetchSub(key, url) {
+/* v5/S6: ریدایرکت‌ها دستی و با اعتبارسنجیِ «هر پرش» دنبال می‌شوند — قبلاً
+ * redirect:'follow' بود و مبدأ می‌توانست به آدرس داخلی/خصوصی هدایت کند.
+ * opts.dispatcher (فقط Node) همان Agent پین‌شده است (S5). */
+const CFG_HOPS = 5;
+
+async function fetchSub(key, url, opts) {
   const t0 = Date.now();
+  const dispatcher = opts && opts.dispatcher ? opts.dispatcher : undefined;
+  let u = url;
   let resp;
-  try {
-    resp = await fetch(url, {
-      headers: {
-        'user-agent': UA,
-        'accept': 'text/plain,*/*;q=0.8',
-      },
-      redirect: 'follow',
-      signal: cfgSignal(FETCH_TIMEOUT),
-    });
-  } catch (e) {
-    const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
-    throw new Error(aborted ? 'پاسخ گیت‌هاب بیش از ۲۵ ثانیه طول کشید.' : 'اتصال به گیت‌هاب برقرار نشد.');
+  for (let hop = 0; hop <= CFG_HOPS; hop++) {
+    const safe = safeSubUrl(u); // هر پرش هم از نظر SSRF چک می‌شود
+    if (!safe) throw new Error('مقصد ریدایرکت مجاز نیست.');
+    u = safe;
+    try {
+      resp = await fetch(u, {
+        headers: {
+          'user-agent': UA,
+          'accept': 'text/plain,*/*;q=0.8',
+        },
+        redirect: 'manual',
+        signal: cfgSignal(FETCH_TIMEOUT),
+        ...(dispatcher ? { dispatcher } : {}),
+      });
+    } catch (e) {
+      const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
+      throw new Error(aborted ? 'پاسخ منبع بیش از ۲۵ ثانیه طول کشید.' : 'اتصال به منبع برقرار نشد.');
+    }
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) break;
+      try { u = new URL(loc, u).href; } catch (_) { throw new Error('آدرس ریدایرکت خراب است.'); }
+      try { if (resp.body) await resp.body.cancel(); } catch (_) { /* بسته */ }
+      continue;
+    }
+    break;
   }
-  if (!resp.ok) throw new Error('گیت‌هاب کد ' + resp.status + ' برگرداند.');
+  if (!resp) throw new Error('دریافت منبع ممکن نشد.');
+  if (!resp.ok) throw new Error('منبع کد ' + resp.status + ' برگرداند.');
   let buf;
   try { buf = await resp.arrayBuffer(); } catch (_) { throw new Error('بدنه‌ی پاسخ خوانده نشد.'); }
   if (buf.byteLength === 0) throw new Error('پاسخ خالی بود.');
@@ -3136,10 +3327,10 @@ async function fetchSub(key, url) {
   return { parsed, ms: Date.now() - t0 };
 }
 
-async function getSub(key, url) {
+async function getSub(key, url, opts) {
   const hit = cacheGet(key);
   if (hit) return { parsed: hit.parsed, ms: 0, cached: true, at: hit.at };
-  const out = await fetchSub(key, url);
+  const out = await fetchSub(key, url, opts);
   return { ...out, cached: false };
 }
 
@@ -3181,7 +3372,7 @@ function  configsPage() {
  * @param {URL} url شیء URL کامل درخواست
  * @param {string} cip IP کاربر (برای محدودیت نرخ؛ خالی = بدون محدودیت)
  */
-async function  handleConfigs(url, cip) {
+async function  handleConfigs(url, cip, opts) {
   let path;
   try { path = decodeURI(url.pathname); } catch (_) { path = url.pathname; }
   if (path !== '/configs' && path !== '/api/configs') return null;
@@ -3228,7 +3419,7 @@ async function  handleConfigs(url, cip) {
 
   let sub;
   try {
-    sub = await getSub(key, target);
+    sub = await getSub(key, target, opts);
   } catch (e) {
     return cfgJson({ ok: false, error: String(e && e.message || e), src: label }, 502);
   }
@@ -3515,8 +3706,8 @@ fetch('/api/configs',{cache:'no-store'})
 
 
 
-/* مسیرهای رزروشده‌ی داخلی — در حالت SPA نباید به کوکی مبدأ برند */
-const RESERVED_PATH = /^(\/$|\/newtab$|\/remote$|\/configs$|\/yt(?:\/|$)|\/login$|\/logout$|\/health$|\/favicon\.ico$|\/assets\/|\/api\/|\/_ip|\/proxy$|\/shot$|\/__)/i;
+/* مسیرهای رزروشده‌ی داخلی — در حالت SPA نباید به کوکی مبدأ برند
+ * (v5/ADR-5: تعریف محلی حذف شد — تک‌منبعِ حقیقت isReservedPath در lib.mjs؛ S8) */
 
 /* --------------------------- کش Cloudflare --------------------------- */
 
@@ -3525,21 +3716,30 @@ const CACHE_TYPES = /^(image\/|video\/|audio\/|font\/|text\/css|application\/jav
 // سقف بازنویسی روی ورکر: پلن رایگان سهم CPU کمی دارد؛ ۱۵MB ریسک بود.
 const WORKER_REWRITE_MAX = 4 * 1024 * 1024;
 
-function cacheTtlOf(resp) {
-  const cc = resp.headers.get('cache-control') || '';
-  const m = /max-age\s*=\s*(\d+)/i.exec(cc);
-  if (m) return Math.min(Number(m[1]) || 1800, 21600);
-  return 1800;
-}
+/* (v5/S16: تعریف محلی cacheTtlOf حذف شد — نسخه‌ی مشترکِ lib.mjs حالا
+ * no-store/no-cache/private مبدأ را هم رعایت می‌کند؛ TTL صفر = ذخیره نکن.) */
 
-function html(status, body) {
-  return new Response(body, {
-    status,
+/* پاسخ 429 استاندارد برای مسیرهای remote — سوچه‌ی مشترک با server.js (v5/S7) */
+function jsonRespRateLimited() {
+  return new Response(JSON.stringify({ ok: false, error: 'درخواست‌های زیاد؛ کمی صبر کن.' }), {
+    status: 429,
     headers: {
-      'content-type': 'text/html; charset=utf-8',
+      'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
       'x-robots-tag': 'noindex',
     },
+  });
+}
+
+function html(status, body) {
+  // v5/S14: هدرهای سخت‌کننده روی صفحات خود برنامه (شل/لاگین/خطا)
+  return new Response(body, {
+    status,
+    headers: securityHeaders({
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-robots-tag': 'noindex',
+    }),
   });
 }
 
@@ -3560,8 +3760,14 @@ function newSid() {
 
 /* ------------------- محدودیت نرخ (حافظه‌ی isolate) ------------------- */
 
-const RATE_LIMIT = 300;      // در دقیقه برای هر IP — با env قابل تغییر نیست (ورکر بدون KV)
-const IP_RATE_LIMIT = 30;
+/* v5/S12: سقف‌ها داخل fetch از env خوانده می‌شوند (متغیرهای Worker:
+   RATE_LIMIT_PER_MIN / IP_API_LIMIT_PER_MIN / REMOTE_API_LIMIT_PER_MIN) —
+   قبلاً ثابت بودند و تغییرشان نیازمند تغییر کد بود. */
+function envLimit(env, name, dflt) {
+  const n = Number((env && env[name]) || dflt);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+
 const buckets = new Map();   // "zone|ip" -> {t, n}
 function rateLimited(ip, zone, limit) {
   const k = zone + '|' + ip;
@@ -3598,10 +3804,17 @@ async function safeEq(a, b) {
   return (await d(a)) === (await d(b));
 }
 
-async function authValue(env) {
-  const data = new TextEncoder().encode('web-proxy-auth-v1:' + String((env && env.PROXY_PASSWORD) || ''));
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+/* v5/S3/ADR-2: کوکی احراز هویت حالا توکن امضاشده‌ی nonce.exp.sig است (تابع
+ * مشترک lib.mjs) — قبلاً مقدار ایستای SHA-256(رمز) بود که: (۱) یک بار لو شود
+ * تا ۳۰ روز معتبر است، (۲) قابل ابطال نیست، (۳) آفلاین قابل brute-force به
+ * خود رمز است. «خروج از همه دستگاه‌ها» = تغییر رمز یا PX_SESSION_SECRET. */
+function sessionSecret(env) {
+  return String((env && env.PX_SESSION_SECRET) || '').trim();
+}
+
+async function authOk(request, env, password) {
+  const cookies = parseCookies(request.headers.get('cookie') || '');
+  return await verifyAuthToken(cookies[AUTH_COOKIE], password, sessionSecret(env));
 }
 
 async function handleLogin(request, env, password, ip) {
@@ -3612,12 +3825,13 @@ async function handleLogin(request, env, password, ip) {
   try { const fd = await request.formData(); pass = String(fd.get('password') || ''); } catch (_) { /* خالی */ }
   if (await safeEq(pass, password)) {
     loginFails.delete(ip);
+    const token = await createAuthToken(password, sessionSecret(env));
     return new Response(null, {
       status: 302,
-      headers: {
+      headers: securityHeaders({
         'location': '/',
-        'set-cookie': AUTH_COOKIE + '=' + (await authValue(env)) + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000',
-      },
+        'set-cookie': AUTH_COOKIE + '=' + token + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000',
+      }),
     });
   }
   const e = loginFails.get(ip) || { n: 0, at: Date.now() };
@@ -3640,9 +3854,14 @@ export default {
       const cip = request.headers.get('cf-connecting-ip') || 'local';
       const sid = sidOf(request);
       const selfHost = url.host;
+      const LIMITS = {
+        px: envLimit(env, 'RATE_LIMIT_PER_MIN', 300),      // v5/S12
+        ip: envLimit(env, 'IP_API_LIMIT_PER_MIN', 30),
+        remote: envLimit(env, 'REMOTE_API_LIMIT_PER_MIN', 30), // v5/S7
+      };
 
       // محدودیت نرخ کلی (پروکسی + API) — ضد سوءاستفاده
-      if (rateLimited(cip, 'px', RATE_LIMIT)) {
+      if (rateLimited(cip, 'px', LIMITS.px)) {
         return html(429, errorPage(429, 'درخواست‌های زیادی می‌فرستی؛ یک دقیقه صبر کن.', ''));
       }
 
@@ -3651,10 +3870,9 @@ export default {
       // اگر پشت قفل رمز بود، با فعال‌شدن رمز همه‌ی لایه‌ها «مرده» دیده می‌شدند)
       if (path === '/health') return new Response('ok', { status: 200, headers: { 'access-control-allow-origin': '*' } });
 
-      // قفل رمز
+      // قفل رمز (v5/S3: توکن امضاشده — ADR-2)
       if (PASSWORD) {
-        const cookies = parseCookies(request.headers.get('cookie') || '');
-        if (cookies[AUTH_COOKIE] !== (await authValue(env))) {
+        if (!(await authOk(request, env, PASSWORD))) {
           if (url.pathname === '/login') {
             if (request.method === 'POST') return handleLogin(request, env, PASSWORD, cip);
             return html(200, loginPage(false));
@@ -3669,17 +3887,22 @@ export default {
         const sc = [SID_COOKIE + '=' + (sid || newSid()) + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000'];
         return new Response(shellPage(!!PASSWORD), {
           status: 200,
-          headers: {
+          headers: securityHeaders({ // v5/S14
             'content-type': 'text/html; charset=utf-8',
             'cache-control': 'no-store',
             'x-robots-tag': 'noindex',
             'set-cookie': sc,
-          },
+          }),
         });
       }
       if (path === '/newtab') return html(200, newtabPage());
-      /* ---------- مرورگر تصویری (ریموت) ---------- */
+      /* ---------- مرورگر تصویری (ریموت) ----------
+       * v5/S7: /api/nav و /shot محدودیت نرخ مستقل دارند (زنجیره‌ی سنگین
+       * واکشی/عکس‌گیری ثالث). */
       if (path === '/remote' || path === '/api/nav' || path === '/shot') {
+        if (path !== '/remote' && rateLimited(cip, 'remote', LIMITS.remote)) {
+          return jsonRespRateLimited();
+        }
         const r = await handleRemote(url);
         if (r) return r;
       }
@@ -3690,18 +3913,23 @@ export default {
       }
       /* لایه‌ی Cloudflare نمی‌تواند از پروکسی خروجی استفاده کند؛ پنل «تغییر IP»
          این را می‌بیند و کاربر را به لایه‌ی Node (Railway/Render) راهنمایی می‌کند.
-         قفل Origin: CORS باز حذف شد — سایت‌های دیگر به این API دسترسی ندارند. */
+         v5/S1: دروازه‌ی CSRF مشترک (shellRequestOk، ADR-1) — قبلاً فقط Origin
+         چک می‌شد که صفحه‌ی مقصدِ هم‌مبدأ هم می‌توانست عبور کند. POST فقط از
+         صفحات خودِ شل پذیرفته می‌شود (Referer مسیر شل + Sec-Fetch-Site + Origin).
+         v5/S12: سقف نرخ این زون هم از env خوانده می‌شود. */
       if (path === '/_ip' || path === '/_ip/rotate' || path === '/_ip/mode' || path === '/_ip/test') {
         const ipJson = {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
         };
         if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: ipJson });
+        if (rateLimited(cip, 'ip', LIMITS.ip)) {
+          return new Response(JSON.stringify({ ok: false, error: 'درخواست‌های زیاد؛ کمی صبر کن.' }), { status: 429, headers: ipJson });
+        }
         if (request.method === 'POST') {
-          // فقط مبدأ خود سرور (پنل پوسته از طریق /proxy خودش می‌رود)
-          const orig = request.headers.get('origin');
-          if (orig) {
-            try { if (new URL(orig).host !== selfHost) return new Response('forbidden origin', { status: 403, headers: ipJson }); } catch (_) { return new Response('forbidden origin', { status: 403, headers: ipJson }); }
+          const gh = (n) => request.headers.get(n);
+          if (!shellRequestOk(gh, selfHost)) {
+            return new Response(JSON.stringify({ ok: false, error: 'درخواست فقط از صفحات خود برنامه پذیرفته می‌شود.' }), { status: 403, headers: ipJson });
           }
         }
         if (path === '/_ip/test') {
@@ -3847,7 +4075,7 @@ export default {
          (کوکی مبدأ فعال) تا مسیریابی تک‌صفحه‌ای سایت‌ها (بی‌بی‌سی، DW و…)
          location.pathname را درست ببینند. فقط برای مسیرهای غیررزرو. */
       if (pxoNav && (request.method === 'GET' || request.method === 'HEAD') && isDocReq
-          && !RESERVED_PATH.test(turl.pathname)
+          && !isReservedPath(turl.pathname)
           && /text\/html/.test(request.headers.get('accept') || '*/*')) {
         try {
           const rh = new Headers({
@@ -3873,6 +4101,15 @@ function faviconSvg() {
 }
 
 /* ------------------------- پروکسی HLS یوتیوب ------------------------- */
+
+/* v5: لایه‌ی Deno (deno/main.js) ctx را undefined می‌فرستاد و ctx.waitUntil
+ * کرش می‌داد؛ این پوشش امن است — اگر waitUntil نبود، Promise خودش بی‌صدا اجرا می‌شود. */
+function safeWait(ctx, p) {
+  try {
+    if (ctx && typeof ctx.waitUntil === 'function') return ctx.waitUntil(p);
+  } catch (_) { /* پایین */ }
+  try { if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (_) { /* نادیده */ }
+}
 
 async function hlsFetch(request, u, ctx) {
   const headers = {
@@ -3934,7 +4171,7 @@ async function hlsFetch(request, u, ctx) {
     if (len > 0 && len <= 24 * 1024 * 1024) {
       const ttl = Math.min(cacheTtlOf(resp), 21600);
       const buf = await resp.arrayBuffer();
-      ctx.waitUntil(CACHE.put(key, new Response(buf.slice(0), {
+      safeWait(ctx, CACHE.put(key, new Response(buf.slice(0), {
         status: 200,
         headers: { 'content-type': ctype, 'cache-control': 'public, max-age=' + ttl },
       })).catch(() => {}));
@@ -3968,8 +4205,13 @@ async function proxyFetch(request, targetUrl, ctx, sid, originMode) {
   if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) method = 'GET';
 
   /* کش کوتاه صفحه (۳۰ ثانیه): باز کردن دوباره‌ی همین صفحه بدون رفت‌وبرگشت به مبدأ و بدون بازنویسی مجدد.
-     فقط صفحات عمومی کش می‌شوند (بدون کوکی شخصی و بدون set-cookie مبدأ). */
-  if (method === 'GET' && CACHE) {
+     فقط صفحات عمومی کش می‌شوند (بدون کوکی شخصی و بدون set-cookie مبدأ).
+     v5/S4: اگر این نشست کوکی مبدأ برای این سایت دارد (ورودشده)، از کش عمومی
+     هم بازخوانی نمی‌کنیم تا محتوای شخصی کاربر جای محتوای عمومی ننشیند و
+     برعکس محتوای شخصیِ ذخیره‌شده به دیگران نرسد (ADR-3). */
+  let hasPersonalCookies = false;
+  try { hasPersonalCookies = !!jar.cookie(sid, new URL(targetUrl).origin); } catch (_) { /* نادیده */ }
+  if (method === 'GET' && CACHE && !hasPersonalCookies) {
     try {
       const hit = await CACHE.match(new Request('https://pxcache.internal/page-v44/' + targetUrl));
       if (hit) {
@@ -4024,7 +4266,8 @@ async function proxyFetch(request, targetUrl, ctx, sid, originMode) {
     }
 
     // کش فایل‌های ایستا (عکس/فونت/اسکریپت/ویدیو) — سرعت بارگیری مجدد چند برابر
-    const isGet = method === 'GET' && !range && hop === 0;
+    // v5/S4: درخواستِ شخصی (کوکی مبدأ دارد) کش عمومی را نه می‌خواند نه می‌نویسد
+    const isGet = method === 'GET' && !range && hop === 0 && !personalized;
     if (isGet && CACHE) {
       try {
         const key = new Request('https://pxcache.internal/static/' + url);
@@ -4113,28 +4356,32 @@ async function proxyFetch(request, targetUrl, ctx, sid, originMode) {
     // ایراد قبلی: پاسخِ ذخیره‌شده cache-control نداشت → TTL پیش‌فرضِ کلادفلر (~۲ ساعت)
     // یعنی صفحات قدیمی ساعت‌ها می‌ماندند و دیپلوی‌های جدید دیر اثر می‌کردند.
     // نسخه‌ی کلید (v44) با هر تغییرِ پچ کلاینت عوض می‌شود تا کل کشِ قدیمی بی‌اثر شود.
+    // v5/S4: مبدأِ no-store/private هم رعایت می‌شود (cacheTtlOf مشترک؛ TTL=0 → ذخیره نکن)
     if (isHtml && method === 'GET' && CACHE && resp.status === 200 && !personalized
-      && !resp.headers.get('set-cookie') && text.length <= 768 * 1024 && !/https?:\/\/[^/@]+@/.test(targetUrl)) {
+      && !resp.headers.get('set-cookie') && cacheTtlOf(resp.headers) > 0
+      && text.length <= 768 * 1024 && !/https?:\/\/[^/@]+@/.test(targetUrl)) {
       const mk = () => new Response(text, {
         headers: { 'content-type': 'text/html; charset=utf-8', 'x-px-final': finalUrl, 'cache-control': 'public, max-age=30' },
       });
       out.set('x-px-cache', 'MISS');
-      ctx.waitUntil(CACHE.put(new Request('https://pxcache.internal/page-v44/' + targetUrl), mk()).catch(() => {}));
+      safeWait(ctx, CACHE.put(new Request('https://pxcache.internal/page-v44/' + targetUrl), mk()));
       if (finalUrl !== targetUrl) {
-        ctx.waitUntil(CACHE.put(new Request('https://pxcache.internal/page-v44/' + finalUrl), mk()).catch(() => {}));
+        safeWait(ctx, CACHE.put(new Request('https://pxcache.internal/page-v44/' + finalUrl), mk()));
       }
     }
     return new Response(text, { status: resp.status, headers: out });
   }
 
   // محتوای باینری/ایستا: جریانی + کش ایستاها برای سرعت
-  const isGet2 = method === 'GET' && !request.headers.get('range');
-  if (isGet2 && CACHE && resp.status === 200 && CACHE_TYPES.test(ctype) && !resp.headers.get('set-cookie')) {
+  // v5/S4: پاسخ‌های شخصی (کوکی ارسال‌شده) و مبدأِ no-store/private ذخیره نمی‌شوند
+  const isGet2 = method === 'GET' && !request.headers.get('range') && !personalized;
+  if (isGet2 && CACHE && resp.status === 200 && CACHE_TYPES.test(ctype) && !resp.headers.get('set-cookie')
+      && cacheTtlOf(resp.headers) > 0) {
     const len = Number(resp.headers.get('content-length') || '0');
     if (len > 0 && len <= 24 * 1024 * 1024) {
       const ttl = cacheTtlOf(resp);
       const buf = await resp.arrayBuffer();
-      ctx.waitUntil(CACHE.put(new Request('https://pxcache.internal/static/' + url), new Response(buf.slice(0), {
+      safeWait(ctx, CACHE.put(new Request('https://pxcache.internal/static/' + url), new Response(buf.slice(0), {
         status: 200,
         headers: { 'content-type': ctype, 'cache-control': 'public, max-age=' + ttl },
       })).catch(() => {}));

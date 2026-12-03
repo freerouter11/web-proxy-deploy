@@ -1,12 +1,17 @@
 {
   "name": "web-proxy",
-  "version": "4.4.0",
+  "version": "5.0.0",
   "private": true,
-  "description": "مرورگر پروکسی شخصی — تب‌ها، یوتیوب، سوییچ سرور، تغییر IP خروجی — نسخه ۴٫۴ — مرورگر تصویری، کانفیگ‌های آماده، حالت SPA",
+  "description": "مرورگر پروکسی شخصی — تب‌ها، یوتیوب، سوییچ سرور، تغییر IP خروجی — نسخه ۵ (امنیت‌سازی: توکن امضاشده، CSRF-gate، DNS پین‌شده، کش غیرشخصی)",
   "type": "module",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node scripts/unit.mjs && node scripts/smoke.mjs && node scripts/worker-test.mjs",
+    "test:unit": "node scripts/unit.mjs",
+    "test:smoke": "node scripts/smoke.mjs",
+    "test:worker": "node scripts/worker-test.mjs",
+    "build:bundle": "node scripts/build-worker-bundle.mjs"
   },
   "engines": {
     "node": ">=18.17"

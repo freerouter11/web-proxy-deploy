@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- v5/S13: cleartext عمومی (HTTP رمزنگاری‌نشده) مسدود شد — قبلاً
+     cleartextTrafficPermitted="true" برای همه‌ی دامنه‌ها مجاز بود و هر
+     ترافیک HTTP قابل شنود/دستکاری بود. همه‌ی لایه‌ها HTTPS هستند. -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true"/>
+    <base-config cleartextTrafficPermitted="false"/>
 </network-security-config>
