@@ -32,7 +32,6 @@ public final class Prefs {
         arrayList.add(new String[]{"کلادفلر ۲", "https://web-proxy-b.aiaikoio323.workers.dev"});
         arrayList.add(new String[]{"کلادفلر ۳", "https://web-proxy-c.aiaikoio323.workers.dev"});
         arrayList.add(new String[]{"کلادفلر ۴", "https://web-proxy-d.aiaikoio323.workers.dev"});
-        arrayList.add(new String[]{"کلادفلر پی (Pages)", "https://web-proxy-p.pages.dev"});
         return arrayList;
     }
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # ساخت APK اپ اندروید — بدون گریدل، فقط با build-tools (aapt2/javac/d8/zipalign/apksigner)
-# خروجی: APK امضاشده با همان versionCode/versionName مانیفست (۴٫۴ = ۹)
+# خروجی: APK امضاشده با همان versionCode/versionName مانیفست (۵٫۰ = ۱۰)
 #
 # استفاده (از پوشه‌ی android-app):
 #   scripts/build-apk.sh
@@ -38,7 +38,7 @@ echo "2) aapt2 link - manifest + resources + R.java"
   --manifest app/src/main/AndroidManifest.xml \
   --java "$B/gen" \
   --min-sdk-version 21 --target-sdk-version 34 \
-  --version-code 9 --version-name 4.4 \
+  --version-code 10 --version-name 5.0 \
   "$B/res.zip"
 
 echo "3) javac - 8 classes + generated R"
